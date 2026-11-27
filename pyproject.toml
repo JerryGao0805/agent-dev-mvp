@@ -1,0 +1,27 @@
+[project]
+name = "ledger-agent"
+version = "0.1.0"
+description = "A personal bookkeeping agent built on a hand-written Claude agent loop"
+readme = "README.md"
+authors = [
+    { name = "JerryGao0805", email = "yanggao0805@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.14.0",
+]
+
+[project.scripts]
+ledger = "ledger_agent.main:main"
+
+[build-system]
+requires = ["uv_build>=0.10.11,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
