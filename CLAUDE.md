@@ -9,8 +9,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 1. **阶段 1（当前）**：直接调用 Messages API，**手写 agent 循环**。学习目标是弄懂循环的每一步，所以不要把它替换成 SDK 的 Tool Runner。
    - 最小版：核心循环 + 增 / 查 / 统计三个工具。✅
    - 扎实版：流式输出（自己处理底层事件）、删除 / 修改前由代码请用户确认、token 用量与费用统计。✅
-   - 下一步：prompt caching。先用 `/usage` 看到 input tokens 一轮比一轮大，再加 caching 对比效果。
-2. **阶段 2**：用 Tool Runner（`client.beta.messages.tool_runner` + `@beta_tool`）把同样的功能重写一遍，和阶段 1 对比。两个版本要同时保留，不要覆盖阶段 1。
+   - Prompt caching：自动缓存（请求顶层 `cache_control`），`/usage` 显示缓存读 / 写、命中率和节省比例。✅
+2. **阶段 2（下一步）**：用 Tool Runner（`client.beta.messages.tool_runner` + `@beta_tool`）把同样的功能重写一遍，和阶段 1 对比。两个版本要同时保留，不要覆盖阶段 1。
 3. **阶段 3（可选）**：体验 Managed Agents。
 
 ## 常用命令
@@ -46,6 +46,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - **`execute_tool` 和 `describe_action` 永远不抛异常。** 参数错误、工具 bug 都返回 `(错误文字, True)`，作为 `is_error` 的结果交给模型，让模型自己修正参数重试。
 - **确认由代码强制执行，不靠 prompt。** 有 describer 的工具（`_DESCRIBERS`：`delete_expense`、`update_expense`）在 `_run_tool` 里必须先过 `confirm()`。预览出错时直接把错误交给模型，不询问用户，也不执行。预览和执行共用同一个解析函数（比如 `_parse_update`），保证用户看到的就是会被执行的。工具 description 里告诉模型"系统会自动确认"，避免模型在对话里再问一遍。
 - **所有工具都开了 `eager_input_streaming`，所以服务端不再校验参数。** 校验全靠 `tools.py`：字符串字段不能用 `str()` 强转，非 dict 的输入要拒绝。遇到 `max_tokens` 或 `refusal` 时绝不执行工具。SDK 解析不了 JSON 时会在迭代 stream 时抛 `ValueError`，循环有上限地重新请求；只捕获 `ValueError`，API 错误照常上抛。
+- **缓存前缀在整个会话里必须保持不变。** 用的是自动缓存：`_request_params` 在请求顶层加 `cache_control`，服务端把断点放在最后一个块上并自动后移，`messages` 和 `system` 里不打任何标记。前缀按 tools → system → messages 拼接，工具定义、system prompt、thinking 配置、effort 只要在会话中途变了，后面的缓存就全部失效。所以 system prompt 只在启动时生成一次，里面不能放每次请求都会变的内容（比如精确时间）。已知限制：`/reset` 或撤销一轮之后，工具和 system 那部分不会命中缓存，因为只有最后一块写过缓存。如果在意，可以在 system 上再加一个显式断点。
 - **用量统计和对话历史是两本账。** 被撤销的轮次照样计入 `UsageTracker`。流已开始但中途失败的请求只计次数（`record_unfinished`），因为拿不到准确用量。
 - **`TOOL_SCHEMAS` 和 `_HANDLERS` 必须一一对应**，`test_every_schema_has_a_handler` 会检查这一点。
 - **金额在数据库里存成整数分**（`amount_cents`），对外统一用元。所有统计都在 SQL 里完成，system prompt 也要求模型不要自己算。
@@ -59,13 +60,16 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - 所有测试都用 `monkeypatch.setenv("LEDGER_DB_PATH", tmp_path/...)` 隔离数据库。
 - 想用**真实 SDK** 验证事件解析但不花钱：构造 `anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))`，让 handler 返回手写的 SSE 文本。SDK 2.x 用的是 `httpx2`，不是 `httpx`。
 
-## SDK 和模型注意事项（anthropic 2.x + Claude Opus 5.5）
+## SDK 和模型注意事项（anthropic 2.x；当前模型 Claude Haiku 5.5）
 
-- 用的是 `client.beta.messages.stream`，不是非 beta 接口。原因是服务端拒绝回退 `fallbacks="default"` 需要 beta 头 `server-side-fallback-2026-07-01`，而非 beta 接口没有 `fallbacks` 参数。
+模型由 `agent.py` 的 `MODEL` 常量决定，当前是 `claude-haiku-5-5`。想换回 Opus，改成 `claude-opus-5-5` 即可；回退参数和价格表都已经按模型区分。
+
+- 用的是 `client.beta.messages.stream`，不是非 beta 接口。原因是服务端拒绝回退 `fallbacks="default"` 需要 beta 头 `server-side-fallback-2026-07-01`，而非 beta 接口没有 `fallbacks` 参数。**只有 `_SERVER_FALLBACK_MODELS` 里的模型（Opus 5.5）才会带上 `fallbacks` 和 beta 头。Haiku 5.5 没有服务端回退**，官方要求不要发这个参数：发 `"default"` 时，被拒绝的请求仍然是拒绝；发模型列表会返回 400。Haiku 的拒绝由循环里的 `refusal` 分支处理。
 - **遍历 beta stream 时，SDK 会同时推送底层事件和派生事件**（`text`、`thinking`、`input_json`、`signature` 等）。显示逻辑只处理 `content_block_start` / `content_block_delta` / `content_block_stop`，否则内容会打印两遍。SDK 推送的 `content_block_stop` 带有 `content_block`，也就是拼好的完整块。最终回复用 `stream.get_final_message()` 获取。
 - `fallback` 块的属性是 `from_` 和 `to`（`from` 是 Python 关键字）。
-- **用量**：`usage.output_tokens` 是计费总数，已经包含思考 token，`output_tokens_details.thinking_tokens` 是其中的拆分，可能为 None。发生回退时，顶层 usage 只统计最后那次尝试，按 `usage.iterations` 逐项计价才准确。价格在 `usage.py` 的 `PRICES_PER_MTOK`，来自官方价格页，改动前要重新核对。
-- Opus 5.5 的 thinking **不能关闭**（`{"type": "disabled"}` 会返回 400），只能用 `output_config.effort` 控制思考深度。这里设置了 `display: "summarized"`，用来在终端显示推理摘要。简单请求时模型可能完全不思考（`thinking_tokens` 为 0）。
-- Opus 5.5 **不支持强制调用工具**（`tool_choice` 设为 `any` 或 `tool` 会返回 400）。想让模型调用某个工具，只能靠工具的 description 和 system prompt 引导。
+- **用量**：`usage.output_tokens` 是计费总数，已经包含思考 token，`output_tokens_details.thinking_tokens` 是其中的拆分，可能为 None。**开了缓存后，`usage.input_tokens` 只统计缓存断点之后的部分**，完整输入 = `cache_read_input_tokens + cache_creation_input_tokens + input_tokens`。缓存写入按 `usage.cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` 分别计价。5 分钟写入是原价的 1.25 倍，1 小时写入是 2 倍；缓存读取在 Haiku 5.5 上是 0.1 倍，在 Opus 5.5 上是 0.05 倍。**Haiku 5.5 按提示长度分两档计价**：一个请求的提示（**包括缓存读和缓存写**）超过 100K tokens 时，这个请求的所有 token（包括输出）都按高一档计价（$0.50 / $2.50，标准档是 $0.10 / $0.50）。每个请求单独判断。`PRICES_PER_MTOK` 里用 `long_prompt` 表示这一档。Haiku 一次请求的费用常常不到 $0.001，所以显示时小于 $0.01 的金额保留 6 位小数。流式时，缓存用量在 `message_start` 里。发生回退时，顶层 usage 只统计最后那次尝试，按 `usage.iterations` 逐项计价才准确。价格在 `usage.py` 的 `PRICES_PER_MTOK`，来自官方价格页，改动前要重新核对。
+- **thinking**：两个模型都只支持 adaptive thinking，用 `output_config.effort` 控制思考深度，默认都是 `medium`。**Haiku 5.5 默认不返回思考内容**（thinking 块的文字为空，只有 signature），所以必须设置 `display: "summarized"` 才能在终端看到推理摘要。`{"type": "disabled"}` 在 Haiku 5.5 上只有 effort 为 high 或更低时才接受，在 Opus 5.5 上一律返回 400。这里两个都不用。简单请求时模型可能完全不思考（`thinking_tokens` 为 0）。
+- **强制调用工具**：Opus 5.5 不支持（`tool_choice` 设为 `any` 或 `tool` 返回 400）。Haiku 5.5 支持，但强制时会跳过 thinking。这里一律用 `auto`，靠工具的 description 和 system prompt 引导。
+- **thinking 块和对话前缀绑定在一起**：把 thinking 块发回 API 时，它之前的 `system`、`tools` 和 `messages` 必须和生成它时完全一样，否则可能返回 400。所以对话历史只能在末尾追加，不能修改前面的内容。撤销本轮只删除末尾一整轮，符合这个要求。
 - `stop_reason` 有 8 种取值（见 `anthropic/types/beta/beta_stop_reason.py`），循环里有兜底分支处理其余情况。
 - 不确定 SDK 参数时，直接查 `.venv/lib/python3.12/site-packages/anthropic/` 里的类型定义，或者用 `inspect.signature` 检查。2.x 的接口可能和 1.x 的文档不一样。

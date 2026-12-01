@@ -17,14 +17,21 @@ import anthropic
 from .tools import TOOL_SCHEMAS, describe_action, execute_tool, requires_confirmation
 from .usage import UsageTracker
 
-MODEL = "claude-opus-5-5"
+MODEL = "claude-haiku-5-5"  # 快、便宜；想换回 Opus 就改成 "claude-opus-5-5"
 MAX_TOKENS = 16000
 MAX_TOOL_ROUNDS = 10  # 一轮用户输入里最多发几次请求，防止死循环
 MAX_JSON_RETRIES = 2  # 工具参数 JSON 解析失败时，最多连续重试几次
 EFFORT = "medium"  # low / medium / high / xhigh / max：思考深度与 token 花费的权衡
 
-# 服务端拒绝回退：如果模型出于安全策略拒绝请求，API 会自动换一个模型重试
+# 服务端拒绝回退：如果模型出于安全策略拒绝请求，API 会自动换一个模型重试。
+# 只有部分模型有回退目标；Haiku 5.5 没有——带上 fallbacks="default" 被拒绝的请求也仍然是拒绝，
+# 所以只对支持的模型发送。拒绝由循环里的 refusal 分支处理。
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_SERVER_FALLBACK_MODELS = {"claude-opus-5-5"}
+
+# 自动 prompt caching 的有效期。"5m"：写入价 1.25 倍；"1h"：写入价 2 倍，但停顿很久也不会过期。
+# 一轮内多次调用工具，请求之间只隔几秒，5 分钟足够，省下的钱大部分来自这里。
+CACHE_TTL = "5m"
 
 _WEEKDAYS = "一二三四五六日"
 
@@ -100,17 +107,30 @@ def _warn(message: str) -> None:
 # ---------- 一次请求：流式接收 ----------
 
 def _request_params(system: str, messages: list) -> dict:
-    return dict(
+    """一次请求的全部参数。
+
+    关于 cache_control（自动 prompt caching）：
+    - 服务端把「到最后一个块为止的前缀」的计算结果存起来；下次请求只要开头逐字节相同，
+      就直接读缓存（Haiku 5.5 收原价的 0.1 倍，Opus 5.5 是 0.05 倍），只计算新增的部分。
+    - 断点自动放在最后一个块上，随着对话变长自动往后挪，所以 messages 不用打任何标记。
+    - 前缀按 tools → system → messages 拼接，前面任何一处变了，后面的缓存全部失效。
+      所以工具定义、system、thinking、effort 在整个会话里都不能变，
+      system prompt 里也不能放每次请求都会变的东西（比如精确到秒的时间）。
+    """
+    params = dict(
         model=MODEL,
         max_tokens=MAX_TOKENS,
         system=system,
         tools=TOOL_SCHEMAS,
         messages=messages,
+        # Haiku 5.5 默认不返回思考内容（thinking 字段为空），要看摘要必须显式要 "summarized"
         thinking={"type": "adaptive", "display": "summarized"},
         output_config={"effort": EFFORT},
-        betas=[FALLBACK_BETA],
-        fallbacks="default",
+        cache_control={"type": "ephemeral", "ttl": CACHE_TTL},
     )
+    if MODEL in _SERVER_FALLBACK_MODELS:
+        params.update(betas=[FALLBACK_BETA], fallbacks="default")
+    return params
 
 
 def _stream_response(client: anthropic.Anthropic, params: dict, usage: UsageTracker):

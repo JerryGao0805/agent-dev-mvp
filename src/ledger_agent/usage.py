@@ -1,21 +1,46 @@
 """Token 用量统计与费用估算。
 
-API 是无状态的，每次请求都要重发完整的对话历史，所以 input tokens 会一轮比一轮大。
-把每次请求的 usage 记下来，就能亲眼看到这一点——这也是下一步要加 prompt caching 的原因。
+API 是无状态的，每次请求都要重发完整的对话历史，所以输入一轮比一轮大。
+prompt caching 让重复的前缀按很低的价格读取——这里把每次请求的用量记下来，
+就能看到缓存读了多少、写了多少、比不缓存省了多少。
+
+开了缓存之后，usage.input_tokens 只统计「缓存断点之后」的部分，完整的输入是：
+    cache_read_input_tokens + cache_creation_input_tokens + input_tokens
 
 注意：统计和对话历史是两本账。一轮被撤销时 messages 会回滚，但已经花掉的钱不会退回，
 所以被撤销的轮次照样计入这里。
 """
 
+import unicodedata
 from dataclasses import dataclass
 
-# 每百万 token 的美元价格。来源：https://platform.claude.com/docs/en/about-claude/pricing（2026-11-29 核对）
-# cache_write 按 5 分钟 TTL 的价格计；下一步加 prompt caching 时如果用 1 小时 TTL，需要再细分。
+# 每百万 token 的美元价格。来源：https://platform.claude.com/docs/en/about-claude/pricing（2026-12-01 核对）
 PRICES_PER_MTOK = {
-    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
-    # 以下是服务端回退（fallbacks="default"）可能换用的模型，回退那次尝试按它们的价格计费
-    "claude-opus-5": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-8": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
+    "claude-haiku-5-5": {
+        "input": 0.10, "output": 0.50,
+        "cache_read": 0.01,  # 0.1 倍
+        "cache_write_5m": 0.125,  # 1.25 倍
+        "cache_write_1h": 0.20,  # 2 倍
+        # Haiku 5.5 按提示长度分两档：一个请求的提示（含缓存读和缓存写）超过 100K tokens 时，
+        # 这个请求的所有 token（包括输出）都按高一档计价。每个请求单独判断。
+        "long_prompt": {
+            "threshold": 100_000,
+            "input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1.00,
+        },
+    },
+    "claude-opus-5-5": {
+        "input": 4.00, "output": 20.00,
+        "cache_read": 0.20,  # Opus 5.5 的缓存读取是原价的 0.05 倍（多数模型是 0.1 倍）
+        "cache_write_5m": 5.00,  # 1.25 倍
+        "cache_write_1h": 8.00,  # 2 倍
+    },
+    # 以下是 Opus 5.5 的服务端回退（fallbacks="default"）可能换用的模型，回退那次尝试按它们的价格计费
+    "claude-opus-5": {
+        "input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write_5m": 6.25, "cache_write_1h": 10.00,
+    },
+    "claude-opus-4-8": {
+        "input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write_5m": 6.25, "cache_write_1h": 10.00,
+    },
 }
 
 
@@ -24,31 +49,91 @@ def estimate_cost(
     input_tokens: int,
     output_tokens: int,
     cache_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
 ) -> float | None:
     """按价格表估算一次尝试的美元费用；价格表里没有这个模型时返回 None。"""
     price = PRICES_PER_MTOK.get(model)
     if price is None:
         return None
+    long_prompt = price.get("long_prompt")
+    prompt_tokens = input_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens
+    if long_prompt and prompt_tokens > long_prompt["threshold"]:
+        price = long_prompt
     return (
         input_tokens * price["input"]
         + output_tokens * price["output"]
         + cache_read_tokens * price["cache_read"]
-        + cache_write_tokens * price["cache_write"]
+        + cache_write_5m_tokens * price["cache_write_5m"]
+        + cache_write_1h_tokens * price["cache_write_1h"]
     ) / 1_000_000
+
+
+@dataclass
+class _Attempt:
+    """一次尝试（没有回退时就是整个请求）的用量。"""
+    model: str
+    uncached: int
+    output: int
+    cache_read: int
+    write_5m: int
+    write_1h: int
+
+    @property
+    def total_input(self) -> int:
+        return self.uncached + self.cache_read + self.write_5m + self.write_1h
+
+    def cost(self) -> float | None:
+        return estimate_cost(self.model, self.uncached, self.output, self.cache_read, self.write_5m, self.write_1h)
+
+    def cost_without_cache(self) -> float | None:
+        # 同样的 token 如果全部按原价计费要花多少：直接换算，不用真的再跑一次
+        return estimate_cost(self.model, self.total_input, self.output)
+
+
+def _attempt(model: str, u) -> _Attempt:
+    """u 是顶层 usage 或 usage.iterations 里的一项，字段名相同。"""
+    write_total = getattr(u, "cache_creation_input_tokens", None) or 0
+    breakdown = getattr(u, "cache_creation", None)  # 按 TTL 拆分的缓存写入
+    write_5m = (breakdown.ephemeral_5m_input_tokens or 0) if breakdown else 0
+    write_1h = (breakdown.ephemeral_1h_input_tokens or 0) if breakdown else 0
+    if write_5m + write_1h == 0:
+        write_5m = write_total  # 没有拆分信息时，按 5 分钟的价格算
+    return _Attempt(
+        model=model,
+        uncached=u.input_tokens or 0,
+        output=u.output_tokens or 0,
+        cache_read=getattr(u, "cache_read_input_tokens", None) or 0,
+        write_5m=write_5m,
+        write_1h=write_1h,
+    )
+
+
+def _sum_or_none(values: list[float | None]) -> float | None:
+    return None if None in values else sum(values)
 
 
 @dataclass
 class RequestUsage:
     turn: int
     model: str  # 最终产出回复的模型
-    input_tokens: int
-    output_tokens: int  # 计费用的总数，已经包含思考 token
-    thinking_tokens: int | None  # output_tokens 里思考用掉的部分；API 没给时为 None
+    input_tokens: int  # 未缓存的输入（缓存断点之后的部分）
     cache_read_tokens: int
     cache_write_tokens: int
+    output_tokens: int  # 计费用的总数，已经包含思考 token
+    thinking_tokens: int | None  # output_tokens 里思考用掉的部分；API 没给时为 None
     cost: float | None  # None 表示有模型不在价格表里
+    cost_without_cache: float | None  # 同样的 token 全部按原价计费时的费用
     fallback: bool  # 这次请求是否经过了服务端回退
+
+    @property
+    def total_input(self) -> int:
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    @property
+    def hit_rate(self) -> float:
+        """缓存命中率：完整输入里有多少是从缓存读的。"""
+        return self.cache_read_tokens / self.total_input if self.total_input else 0.0
 
 
 def usage_from_response(response, turn: int, requested_model: str) -> RequestUsage:
@@ -62,60 +147,79 @@ def usage_from_response(response, turn: int, requested_model: str) -> RequestUsa
     iterations = getattr(u, "iterations", None) or []
 
     if iterations:
-        parts = [
-            (
-                # type="message" 是原本请求的模型那次尝试，它的 model 字段可能为空
-                getattr(it, "model", None) or requested_model,
-                it.input_tokens,
-                it.output_tokens,
-                it.cache_read_input_tokens or 0,
-                it.cache_creation_input_tokens or 0,
-            )
-            for it in iterations
-        ]
+        # type="message" 是原本请求的模型那次尝试，它的 model 字段可能为空
+        attempts = [_attempt(getattr(it, "model", None) or requested_model, it) for it in iterations]
     else:
-        parts = [(
-            response.model,
-            u.input_tokens,
-            u.output_tokens,
-            u.cache_read_input_tokens or 0,
-            u.cache_creation_input_tokens or 0,
-        )]
+        attempts = [_attempt(response.model, u)]
 
-    costs = [estimate_cost(*p) for p in parts]
     return RequestUsage(
         turn=turn,
         model=response.model,
-        input_tokens=sum(p[1] for p in parts),
-        output_tokens=sum(p[2] for p in parts),
+        input_tokens=sum(a.uncached for a in attempts),
+        cache_read_tokens=sum(a.cache_read for a in attempts),
+        cache_write_tokens=sum(a.write_5m + a.write_1h for a in attempts),
+        output_tokens=sum(a.output for a in attempts),
         thinking_tokens=details.thinking_tokens if details else None,
-        cache_read_tokens=sum(p[3] for p in parts),
-        cache_write_tokens=sum(p[4] for p in parts),
-        cost=None if None in costs else sum(costs),
+        cost=_sum_or_none([a.cost() for a in attempts]),
+        cost_without_cache=_sum_or_none([a.cost_without_cache() for a in attempts]),
         fallback=any(getattr(it, "type", None) == "fallback_message" for it in iterations),
     )
 
 
-def _fmt_cost(requests: list[RequestUsage]) -> str:
-    known = sum(r.cost for r in requests if r.cost is not None)
-    text = f"≈ ${known:.4f}"
-    if any(r.cost is None for r in requests):
-        text += "（部分模型价格未知，未计入）"
-    return text
-
+# ---------- 显示 ----------
 
 def _fmt_tokens(requests: list[RequestUsage]) -> str:
-    inp = sum(r.input_tokens for r in requests)
-    out = sum(r.output_tokens for r in requests)
-    text = f"输入 {inp:,} · 输出 {out:,}"
+    total = sum(r.total_input for r in requests)
+    read = sum(r.cache_read_tokens for r in requests)
+    write = sum(r.cache_write_tokens for r in requests)
+    text = f"输入 {total:,}"
+    if read or write:
+        uncached = sum(r.input_tokens for r in requests)
+        text += f"（缓存读 {read:,} · 写 {write:,} · 未缓存 {uncached:,}）"
+    text += f" · 输出 {sum(r.output_tokens for r in requests):,}"
     thinking = [r.thinking_tokens for r in requests if r.thinking_tokens is not None]
     if thinking:
         text += f"（思考 {sum(thinking):,}）"
-    cache_read = sum(r.cache_read_tokens for r in requests)
-    cache_write = sum(r.cache_write_tokens for r in requests)
-    if cache_read or cache_write:
-        text += f" · 缓存读 {cache_read:,} / 写 {cache_write:,}"
     return text
+
+
+def _usd(amount: float) -> str:
+    # Haiku 一次请求常常只要零点零几美分，保留 4 位小数会显示成 $0.0000
+    if amount == 0:
+        return "$0"
+    return f"${amount:.4f}" if amount >= 0.01 else f"${amount:.6f}"
+
+
+def _fmt_cost(requests: list[RequestUsage]) -> str:
+    known = sum(r.cost for r in requests if r.cost is not None)
+    text = f"≈ {_usd(known)}"
+    if any(r.cost is None for r in requests):
+        return text + "（部分模型价格未知，未计入）"
+
+    baseline = sum(r.cost_without_cache for r in requests)
+    if baseline - known > 1e-12:
+        text += f"（不缓存约 {_usd(baseline)}，省 {1 - known / baseline:.0%}）"
+    elif known - baseline > 1e-12:
+        # 只写不读的时候（比如会话的第一次请求），缓存反而更贵：写入价是原价的 1.25 倍
+        text += f"（比不缓存多 {_usd(known - baseline)}：这是缓存写入费，之后读缓存时会省回来）"
+    return text
+
+
+def _display_width(text: str) -> int:
+    # 中文字符在终端里占两格，对齐表格时要算进去
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def _rjust(text: str, width: int) -> str:
+    return " " * max(0, width - _display_width(text)) + text
+
+
+_COLUMNS = [("轮次", 4), ("请求", 4), ("总输入", 9), ("缓存读", 9), ("缓存写", 9),
+            ("未缓存", 8), ("输出", 7), ("费用", 10), ("命中率", 7)]
+
+
+def _row(values: list[str]) -> str:
+    return " ".join(_rjust(v, w) for v, (_, w) in zip(values, _COLUMNS))
 
 
 class UsageTracker:
@@ -156,22 +260,22 @@ class UsageTracker:
         return line
 
     def report(self) -> str:
-        """/usage 命令：会话累计 + 每次请求的明细。重点看「输入」那一列怎么增长。"""
+        """/usage 命令：会话累计 + 每次请求的明细。看「命中率」一列怎么随对话变高。"""
         if not self.requests and not self.unfinished:
             return "本会话还没有发出过请求。"
         lines = [
             f"本会话共 {len(self.requests)} 次请求 · {_fmt_tokens(self.requests)} · {_fmt_cost(self.requests)}",
             "",
-            f"{'轮次':>4} {'请求':>4}  {'输入':>8} {'输出':>7} {'思考':>7} {'费用':>9}  模型",
+            _row([name for name, _ in _COLUMNS]) + "  模型",
         ]
         for i, r in enumerate(self.requests, 1):
-            thinking = f"{r.thinking_tokens:,}" if r.thinking_tokens is not None else "-"
-            cost = f"${r.cost:.4f}" if r.cost is not None else "未知"
+            cost = _usd(r.cost) if r.cost is not None else "未知"
             model = r.model + ("（经回退）" if r.fallback else "")
-            lines.append(
-                f"{r.turn:>6} {i:>6}  {r.input_tokens:>10,} {r.output_tokens:>9,} "
-                f"{thinking:>9} {cost:>11}  {model}"
-            )
+            lines.append(_row([
+                str(r.turn), str(i), f"{r.total_input:,}", f"{r.cache_read_tokens:,}",
+                f"{r.cache_write_tokens:,}", f"{r.input_tokens:,}", f"{r.output_tokens:,}",
+                cost, f"{r.hit_rate:.0%}",
+            ]) + f"  {model}")
         if self.unfinished:
             lines.append(f"\n另有 {self.unfinished} 次请求中途失败（中断或 JSON 解析失败），"
                          "已计费但用量未计入，实际花费略高于上面的数字。")

@@ -179,7 +179,6 @@ def test_parallel_tool_calls_round_trip():
     assert len(client.requests) == 2
     assert client.requests[1]["messages"][-1]["content"] == results
     assert client.requests[0]["tools"] is TOOL_SCHEMAS
-    assert client.requests[0]["fallbacks"] == "default"
 
     # 工具真的写进了数据库
     content, _ = execute_tool("query_expenses", {})
@@ -234,6 +233,37 @@ def test_stops_after_max_tool_rounds():
     run(client, messages, "查一下")
     assert len(client.requests) == agent.MAX_TOOL_ROUNDS
     assert messages == []
+
+
+def test_every_request_enables_automatic_caching():
+    """自动缓存：只在请求顶层加 cache_control，system 和 messages 原样发送，历史里不留任何标记。"""
+    client = FakeClient([
+        reply("tool_use", tool_use("toolu_1", "query_expenses", {})),
+        reply("end_turn", text("还没有记录。")),
+    ])
+    messages = []
+    run(client, messages, "今天记了什么")
+
+    assert len(client.requests) == 2
+    for request in client.requests:
+        assert request["cache_control"] == {"type": "ephemeral", "ttl": agent.CACHE_TTL}
+        assert request["system"] == "sys"  # system 不需要改成带标记的块列表
+    assert "cache_control" not in repr(messages)
+
+
+@pytest.mark.parametrize("model, sends_fallbacks", [("claude-haiku-5-5", False), ("claude-opus-5-5", True)])
+def test_fallbacks_only_sent_to_models_that_have_them(monkeypatch, model, sends_fallbacks):
+    """Haiku 5.5 没有服务端回退，不发 fallbacks；换回 Opus 5.5 时自动带上。"""
+    monkeypatch.setattr(agent, "MODEL", model)
+    client = FakeClient([reply("end_turn", text("你好。"), model=model)])
+    run(client, [], "你好")
+
+    request = client.requests[0]
+    assert request["model"] == model
+    assert ("fallbacks" in request) is sends_fallbacks
+    assert ("betas" in request) is sends_fallbacks
+    if sends_fallbacks:
+        assert request["fallbacks"] == "default" and request["betas"] == [agent.FALLBACK_BETA]
 
 
 def test_system_prompt_contains_today():
