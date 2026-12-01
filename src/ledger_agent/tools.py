@@ -4,12 +4,23 @@
 它完全依靠 description 判断「什么时候该调用哪个工具」，所以描述要写清楚触发条件。
 
 execute_tool 是模型和真实世界之间的边界：模型给出的参数不可信，必须在这里校验。
+开启 eager_input_streaming 后服务端不再替我们校验参数，这里的校验就是唯一一道关。
 """
 
 import json
 from datetime import date as _date
 
 from . import db
+
+# 「需要先查 id」和「系统会自动确认」这两段话，删除和修改工具共用
+_NEEDS_ID = (
+    "需要记录的 id：如果还不知道 id，先用 query_expenses 查出来；"
+    "如果有多笔记录都可能匹配，先问用户是哪一笔，不要猜。"
+)
+_AUTO_CONFIRM = (
+    "调用后系统会自动向用户展示这笔记录并请求确认，你不需要在对话里再问一遍「确定吗」。"
+    "如果结果显示用户拒绝了，告诉用户未执行即可，不要重试。"
+)
 
 TOOL_SCHEMAS = [
     {
@@ -19,6 +30,8 @@ TOOL_SCHEMAS = [
             "例如「午饭35」「昨天打车花了28块」。"
             "如果一句话里包含多笔支出，对每一笔分别调用一次。返回新记录（含 id）。"
         ),
+        # 流式请求里，让工具参数一边生成一边推送，不必等服务端缓冲校验完整个参数
+        "eager_input_streaming": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -48,10 +61,11 @@ TOOL_SCHEMAS = [
         "description": (
             "查询支出明细记录。当用户想看「具体是哪几笔账」时调用，"
             "例如「今天记了什么」「上周买了哪些东西」「找一下和咖啡有关的记录」。"
-            "所有参数都是可选的过滤条件。返回匹配的记录（按日期倒序，最多 limit 条），"
+            "所有参数都是可选的过滤条件。返回匹配的记录（按日期倒序，最多 limit 条，每条含 id），"
             "以及全部匹配记录的总笔数 count 和总金额 total。"
             "如果用户只关心合计数字或分类占比，优先使用 summarize_expenses。"
         ),
+        "eager_input_streaming": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -88,6 +102,7 @@ TOOL_SCHEMAS = [
             "需要对比两个时间段时，对每个时间段各调用一次。"
             "金额由数据库精确计算，请直接使用返回的数字，不要自己重新计算。"
         ),
+        "eager_input_streaming": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -106,6 +121,43 @@ TOOL_SCHEMAS = [
                 },
             },
             "required": ["start_date", "end_date", "group_by"],
+        },
+    },
+    {
+        "name": "delete_expense",
+        "description": (
+            "删除一笔已记录的支出。当用户明确要求删除某笔记录时调用，"
+            "例如「删掉刚才那笔午饭」「昨天那笔打车记错了，删了吧」。"
+            + _NEEDS_ID + _AUTO_CONFIRM
+        ),
+        "eager_input_streaming": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "要删除的记录 id"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "update_expense",
+        "description": (
+            "修改一笔已记录的支出的金额、分类、备注或日期。当用户要求更正某笔记录时调用，"
+            "例如「把打车那笔改成 30」「午饭那笔的分类应该是娱乐」。"
+            "只传需要修改的字段，至少传一个。"
+            + _NEEDS_ID + _AUTO_CONFIRM
+        ),
+        "eager_input_streaming": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "要修改的记录 id"},
+                "amount": {"type": "number", "description": "新金额，单位：元，必须大于 0"},
+                "category": {"type": "string", "enum": db.CATEGORIES, "description": "新分类"},
+                "note": {"type": "string", "description": "新备注"},
+                "date": {"type": "string", "description": "新日期，格式 YYYY-MM-DD"},
+            },
+            "required": ["id"],
         },
     },
 ]
@@ -130,8 +182,10 @@ def _optional_date(tool_input: dict, field: str) -> str | None:
 
 
 def _parse_date(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ToolInputError(f"{field} 必须是 YYYY-MM-DD 格式的字符串，收到：{value!r}")
     try:
-        return _date.fromisoformat(str(value)).isoformat()
+        return _date.fromisoformat(value).isoformat()
     except ValueError:
         raise ToolInputError(f"{field} 必须是 YYYY-MM-DD 格式的日期，收到：{value!r}") from None
 
@@ -143,25 +197,77 @@ def _optional_category(tool_input: dict) -> str | None:
     return category
 
 
+def _optional_str(tool_input: dict, field: str) -> str | None:
+    # 不用 str() 强转：参数被截断或类型错了，要报错让模型重来，而不是悄悄存一个怪字符串
+    value = tool_input.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ToolInputError(f"{field} 必须是字符串，收到：{value!r}")
+    return value.strip()
+
+
+def _require_str(tool_input: dict, field: str) -> str:
+    value = _optional_str(tool_input, field)
+    if value is None:
+        raise ToolInputError(f"缺少必填参数 {field}")
+    return value
+
+
+def _parse_amount(value: object) -> int:
+    """校验金额（元）并换算成整数分。"""
+    # bool 是 int 的子类，要单独排除
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ToolInputError(f"amount 必须是数字，收到：{value!r}")
+    if value <= 0:
+        raise ToolInputError(f"amount 必须大于 0，收到：{value}。本工具只记录支出。")
+    return round(value * 100)
+
+
+def _parse_id(tool_input: dict) -> int:
+    value = tool_input.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ToolInputError(f"id 必须是正整数，收到：{value!r}")
+    return value
+
+
+def _require_existing(expense_id: int) -> dict:
+    record = db.get_expense(expense_id)
+    if record is None:
+        raise ToolInputError(f"不存在 id 为 {expense_id} 的记录，请先用 query_expenses 查询正确的 id")
+    return record
+
+
+def _parse_update(tool_input: dict) -> tuple[int, dict]:
+    """解析 update_expense 的参数 → (id, 要修改的列)。生成确认预览和真正执行都用它，
+    保证用户在预览里看到的，就是之后真正会写进数据库的。"""
+    expense_id = _parse_id(tool_input)
+    changes: dict = {}
+    if tool_input.get("amount") is not None:
+        changes["amount_cents"] = _parse_amount(tool_input["amount"])
+    if (category := _optional_category(tool_input)) is not None:
+        changes["category"] = category
+    if (note := _optional_str(tool_input, "note")) is not None:
+        changes["note"] = note
+    if (new_date := _optional_date(tool_input, "date")) is not None:
+        changes["date"] = new_date
+    if not changes:
+        raise ToolInputError("至少要提供 amount、category、note、date 中的一个要修改的字段")
+    return expense_id, changes
+
+
 # ---------- 工具实现 ----------
 
 def _add_expense(tool_input: dict) -> dict:
-    amount = tool_input.get("amount")
-    # bool 是 int 的子类，要单独排除
-    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
-        raise ToolInputError(f"amount 必须是数字，收到：{amount!r}")
-    if amount <= 0:
-        raise ToolInputError(f"amount 必须大于 0，收到：{amount}。本工具只记录支出。")
-
+    amount_cents = _parse_amount(tool_input.get("amount"))
     category = _optional_category(tool_input)
     if category is None:
         raise ToolInputError("缺少必填参数 category")
-
-    note = str(tool_input.get("note", "")).strip()
+    note = _require_str(tool_input, "note")
     expense_date = _optional_date(tool_input, "date") or _date.today().isoformat()
 
     return db.add_expense(
-        amount_cents=round(amount * 100),
+        amount_cents=amount_cents,
         category=category,
         note=note,
         date=expense_date,
@@ -182,7 +288,7 @@ def _query_expenses(tool_input: dict) -> dict:
         start_date=start,
         end_date=end,
         category=_optional_category(tool_input),
-        keyword=tool_input.get("keyword") or None,
+        keyword=_optional_str(tool_input, "keyword") or None,
         limit=min(limit, 200),
     )
 
@@ -200,11 +306,80 @@ def _summarize_expenses(tool_input: dict) -> dict:
     return db.summarize_expenses(start, end, group_by)
 
 
+def _delete_expense(tool_input: dict) -> dict:
+    expense_id = _parse_id(tool_input)
+    deleted = db.delete_expense(expense_id)
+    if deleted is None:
+        raise ToolInputError(f"不存在 id 为 {expense_id} 的记录")
+    return {"deleted": deleted}
+
+
+def _update_expense(tool_input: dict) -> dict:
+    expense_id, changes = _parse_update(tool_input)
+    before = _require_existing(expense_id)
+    after = db.update_expense(expense_id, changes)
+    if after is None:
+        raise ToolInputError(f"不存在 id 为 {expense_id} 的记录")
+    return {"before": before, "after": after}
+
+
 _HANDLERS = {
     "add_expense": _add_expense,
     "query_expenses": _query_expenses,
     "summarize_expenses": _summarize_expenses,
+    "delete_expense": _delete_expense,
+    "update_expense": _update_expense,
 }
+
+
+# ---------- 危险操作的确认预览 ----------
+
+def _format_record(r: dict) -> str:
+    return f"#{r['id']}：{r['date']} {r['category']} {r['amount']:.2f} 元「{r['note']}」"
+
+
+def _describe_delete(tool_input: dict) -> str:
+    record = _require_existing(_parse_id(tool_input))
+    return f"将删除 {_format_record(record)}"
+
+
+_FIELD_LABELS = [("amount_cents", "金额"), ("category", "分类"), ("note", "备注"), ("date", "日期")]
+
+
+def _describe_update(tool_input: dict) -> str:
+    expense_id, changes = _parse_update(tool_input)
+    record = _require_existing(expense_id)
+    old = {**record, "amount_cents": f"{record['amount']:.2f}"}
+    new = {**changes}
+    if "amount_cents" in new:
+        new["amount_cents"] = f"{new['amount_cents'] / 100:.2f}"
+    diffs = [f"{label} {old[col]} → {new[col]}" for col, label in _FIELD_LABELS if col in new]
+    return f"将修改 {_format_record(record)}\n    " + "；".join(diffs)
+
+
+# 有 describer 的工具 = 需要用户确认的工具
+_DESCRIBERS = {
+    "delete_expense": _describe_delete,
+    "update_expense": _describe_update,
+}
+
+
+def requires_confirmation(name: str) -> bool:
+    return name in _DESCRIBERS
+
+
+# ---------- 对外入口 ----------
+
+def _call_safely(fn, tool_input: object) -> tuple[object, str | None]:
+    """调用 fn(tool_input)，把所有异常转成给模型看的错误文字。返回 (结果, 错误文字或 None)。"""
+    if not isinstance(tool_input, dict):
+        return None, f"参数错误：工具参数必须是 JSON 对象，收到：{tool_input!r}"
+    try:
+        return fn(tool_input), None
+    except ToolInputError as e:
+        return None, f"参数错误：{e}"
+    except Exception as e:  # 工具自身的 bug 或数据库错误：报告给模型，而不是让整个 agent 崩溃
+        return None, f"工具执行失败：{type(e).__name__}: {e}"
 
 
 def execute_tool(name: str, tool_input: dict) -> tuple[str, bool]:
@@ -216,10 +391,22 @@ def execute_tool(name: str, tool_input: dict) -> tuple[str, bool]:
     handler = _HANDLERS.get(name)
     if handler is None:
         return f"错误：不存在名为 {name!r} 的工具", True
-    try:
-        result = handler(tool_input)
-    except ToolInputError as e:
-        return f"参数错误：{e}", True
-    except Exception as e:  # 工具自身的 bug 或数据库错误：报告给模型，而不是让整个 agent 崩溃
-        return f"工具执行失败：{type(e).__name__}: {e}", True
+    result, error = _call_safely(handler, tool_input)
+    if error is not None:
+        return error, True
     return json.dumps(result, ensure_ascii=False), False
+
+
+def describe_action(name: str, tool_input: dict) -> tuple[str, bool]:
+    """为需要确认的工具生成给「人」看的预览，返回 (预览文字, 是否出错)。
+
+    和 execute_tool 一样永不抛异常。参数不合法或记录不存在时返回错误——
+    调用方据此直接把错误交给模型，根本不会进入确认环节，更不会执行。
+    """
+    describer = _DESCRIBERS.get(name)
+    if describer is None:
+        return f"错误：工具 {name!r} 没有确认预览", True
+    preview, error = _call_safely(describer, tool_input)
+    if error is not None:
+        return error, True
+    return preview, False

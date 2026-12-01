@@ -74,6 +74,45 @@ def add_expense(amount_cents: int, category: str, note: str, date: str) -> dict:
     return _row_to_dict(row)
 
 
+def get_expense(expense_id: int) -> dict | None:
+    """按 id 取一条记录，不存在返回 None。"""
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def delete_expense(expense_id: int) -> dict | None:
+    """删除一条记录，返回被删除的记录；不存在返回 None。"""
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+    return _row_to_dict(row)
+
+
+# 允许修改的列（白名单）：SET 子句里的列名只能来自这里，值一律走参数
+_UPDATABLE = {"amount_cents", "category", "note", "date"}
+
+
+def update_expense(expense_id: int, changes: dict) -> dict | None:
+    """修改一条记录的部分字段，返回修改后的记录；不存在返回 None。"""
+    unknown = set(changes) - _UPDATABLE
+    if unknown or not changes:
+        raise ValueError(f"不可修改的字段：{sorted(unknown) or '（空）'}")
+    columns = sorted(changes)
+    assignments = ", ".join(f"{col} = ?" for col in columns)
+    with _connect() as conn:
+        cur = conn.execute(
+            f"UPDATE expenses SET {assignments} WHERE id = ?",
+            (*(changes[col] for col in columns), expense_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+    return _row_to_dict(row)
+
+
 def query_expenses(
     start_date: str | None = None,
     end_date: str | None = None,
