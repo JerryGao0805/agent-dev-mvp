@@ -14,7 +14,8 @@ from datetime import date
 
 import anthropic
 
-from .tools import TOOL_SCHEMAS, describe_action, execute_tool, requires_confirmation
+from .display import StreamPrinter, show_tool_result, warn
+from .tools import REJECTED_BY_USER, TOOL_SCHEMAS, describe_action, execute_tool, requires_confirmation
 from .usage import UsageTracker
 
 MODEL = "claude-haiku-5-5"  # 快、便宜；想换回 Opus 就改成 "claude-opus-5-5"
@@ -27,7 +28,7 @@ EFFORT = "medium"  # low / medium / high / xhigh / max：思考深度与 token �
 # 只有部分模型有回退目标；Haiku 5.5 没有——带上 fallbacks="default" 被拒绝的请求也仍然是拒绝，
 # 所以只对支持的模型发送。拒绝由循环里的 refusal 分支处理。
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-_SERVER_FALLBACK_MODELS = {"claude-opus-5-5"}
+SERVER_FALLBACK_MODELS = {"claude-opus-5-5"}
 
 # 自动 prompt caching 的有效期。"5m"：写入价 1.25 倍；"1h"：写入价 2 倍，但停顿很久也不会过期。
 # 一轮内多次调用工具，请求之间只隔几秒，5 分钟足够，省下的钱大部分来自这里。
@@ -57,54 +58,7 @@ def build_system_prompt(today: date | None = None) -> str:
 - 记账成功后简短确认即可；查询结果用简洁的列表或一两句话呈现。"""
 
 
-# ---------- 终端显示（ANSI 颜色，不依赖第三方库） ----------
-
-_DIM, _CYAN, _YELLOW, _RESET = "\033[2m", "\033[36m", "\033[33m", "\033[0m"
-
-
-def _on_block_start(block) -> None:
-    """一个 content block 开始：打印前缀，并切换到对应的颜色。"""
-    if block.type == "thinking":
-        print(f"{_DIM}💭 ", end="", flush=True)
-    elif block.type == "redacted_thinking":
-        print(f"{_DIM}💭 [加密的思考内容]", end="", flush=True)
-    elif block.type == "tool_use":
-        print(f"{_CYAN}🔧 {block.name}(", end="", flush=True)
-    elif block.type == "fallback":
-        print(f"{_YELLOW}↪ {block.from_.model} 拒绝了请求，已由 {block.to.model} 接手", end="", flush=True)
-    # text 块没有前缀，直接打印正文
-
-
-def _on_delta(delta) -> None:
-    """一个增量片段到达：原样打印出来。"""
-    if delta.type == "thinking_delta":
-        piece = delta.thinking  # display="summarized" 时是推理摘要的片段
-    elif delta.type == "text_delta":
-        piece = delta.text
-    elif delta.type == "input_json_delta":
-        piece = delta.partial_json  # 工具参数的 JSON，一段一段地到达
-    else:
-        return  # signature_delta 等：给 API 校验用的，不是给人看的
-    print(piece, end="", flush=True)
-
-
-def _on_block_stop(block) -> None:
-    if block.type == "tool_use":
-        print(")", end="")
-    print(_RESET)  # 重置颜色并换行
-
-
-def _show_tool_result(content: str, is_error: bool) -> None:
-    preview = content if len(content) <= 300 else content[:300] + "…"
-    color = _YELLOW if is_error else _DIM
-    print(f"{color}   ↳ {preview}{_RESET}")
-
-
-def _warn(message: str) -> None:
-    print(f"{_YELLOW}⚠ {message}{_RESET}")
-
-
-# ---------- 一次请求：流式接收 ----------
+# ---------- 一次请求：流式接收（逐事件打印的代码在 display.py，和阶段 2 共用） ----------
 
 def _request_params(system: str, messages: list) -> dict:
     """一次请求的全部参数。
@@ -128,40 +82,21 @@ def _request_params(system: str, messages: list) -> dict:
         output_config={"effort": EFFORT},
         cache_control={"type": "ephemeral", "ttl": CACHE_TTL},
     )
-    if MODEL in _SERVER_FALLBACK_MODELS:
+    if MODEL in SERVER_FALLBACK_MODELS:
         params.update(betas=[FALLBACK_BETA], fallbacks="default")
     return params
 
 
 def _stream_response(client: anthropic.Anthropic, params: dict, usage: UsageTracker):
-    """发一次流式请求：边收边打印，最后返回拼好的完整回复（和非流式 create 返回的一样）。
-
-    遍历 stream 时，SDK 除了推送底层事件，还会推送它派生出来的便利事件
-    （text / thinking / input_json / signature …）。这里只处理底层的三种 content_block 事件，
-    否则同一段文字会打印两遍。
-    """
-    started = False  # 收到 message_start 后，这次请求就已经开始计费了
-    in_block = False
+    """发一次流式请求：边收边打印，最后返回拼好的完整回复（和非流式 create 返回的一样）。"""
+    printer = StreamPrinter()
     try:
         with client.beta.messages.stream(**params) as stream:
-            for event in stream:
-                if event.type == "message_start":
-                    started = True
-                elif event.type == "content_block_start":
-                    in_block = True
-                    _on_block_start(event.content_block)
-                elif event.type == "content_block_delta":
-                    _on_delta(event.delta)
-                elif event.type == "content_block_stop":
-                    # SDK 在 stop 事件里附上了拼好的完整块（event.content_block）
-                    _on_block_stop(event.content_block)
-                    in_block = False
+            printer.consume(stream)
             response = stream.get_final_message()
     except BaseException:
-        if in_block:
-            print(_RESET)  # 打印到一半被打断：重置颜色并换行，免得终端一直是灰色/青色
-        if started:
-            usage.record_unfinished()
+        if printer.started:
+            usage.record_unfinished()  # 已经开始计费，但拿不到完整用量
         raise
     usage.record(response, requested_model=MODEL)
     return response
@@ -194,7 +129,7 @@ def _run_tool(name: str, tool_input: dict, confirm: Callable[[str], bool]) -> tu
         if is_error:
             return preview, True  # 参数不合法或记录不存在：不打扰用户，直接把错误交给模型
         if not confirm(preview):
-            return "用户拒绝了此操作，未执行。请告知用户，不要重试。", True
+            return REJECTED_BY_USER, True
     return execute_tool(name, tool_input)
 
 
@@ -233,10 +168,10 @@ def run_turn(
                 # （API 错误不是 ValueError，会直接往上抛。）
                 json_failures += 1
                 if json_failures > MAX_JSON_RETRIES:
-                    _warn(f"工具参数连续 {json_failures} 次无法解析，本轮已撤销。")
+                    warn(f"工具参数连续 {json_failures} 次无法解析，本轮已撤销。")
                     del messages[turn_start:]
                     return
-                _warn(f"模型生成的工具参数不是合法 JSON，重新请求（第 {json_failures} 次）。")
+                warn(f"模型生成的工具参数不是合法 JSON，重新请求（第 {json_failures} 次）。")
                 continue
             json_failures = 0
 
@@ -256,7 +191,7 @@ def run_turn(
                     if block.type != "tool_use":
                         continue
                     result, is_error = _run_tool(block.name, block.input, confirm)
-                    _show_tool_result(result, is_error)
+                    show_tool_result(result, is_error)
                     tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": block.id,
@@ -264,7 +199,7 @@ def run_turn(
                         "is_error": is_error,
                     })
                 if not tool_results:
-                    _warn("stop_reason 是 tool_use，但回复里没有可执行的工具调用，本轮已撤销。")
+                    warn("stop_reason 是 tool_use，但回复里没有可执行的工具调用，本轮已撤销。")
                     del messages[turn_start:]
                     return
                 messages.append({"role": "user", "content": tool_results})
@@ -275,15 +210,15 @@ def run_turn(
 
             # max_tokens / refusal 时绝不执行工具：被截断的 tool_use 参数可能是残缺的
             if response.stop_reason == "max_tokens":
-                _warn("模型输出达到 max_tokens 上限被截断，本轮已撤销。")
+                warn("模型输出达到 max_tokens 上限被截断，本轮已撤销。")
             elif response.stop_reason == "refusal":
-                _warn("模型拒绝了这个请求，本轮已撤销。")
+                warn("模型拒绝了这个请求，本轮已撤销。")
             else:
-                _warn(f"未处理的 stop_reason：{response.stop_reason}，本轮已撤销。")
+                warn(f"未处理的 stop_reason：{response.stop_reason}，本轮已撤销。")
             del messages[turn_start:]
             return
 
-        _warn(f"一轮内请求超过 {MAX_TOOL_ROUNDS} 次仍未结束，本轮已撤销。")
+        warn(f"一轮内请求超过 {MAX_TOOL_ROUNDS} 次仍未结束，本轮已撤销。")
         del messages[turn_start:]
 
     except BaseException:

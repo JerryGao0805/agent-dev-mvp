@@ -368,6 +368,10 @@ def requires_confirmation(name: str) -> bool:
     return name in _DESCRIBERS
 
 
+# 用户在确认环节拒绝时交给模型的结果（阶段 1、阶段 2 共用）
+REJECTED_BY_USER = "用户拒绝了此操作，未执行。请告知用户，不要重试。"
+
+
 # ---------- 对外入口 ----------
 
 def _call_safely(fn, tool_input: object) -> tuple[object, str | None]:

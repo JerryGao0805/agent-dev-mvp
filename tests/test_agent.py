@@ -207,8 +207,11 @@ def test_abnormal_stop_rolls_back_turn(stop_reason):
 
 
 def test_max_tokens_never_runs_truncated_tool_call():
-    """被截断的 tool_use 参数可能是残缺的，绝不能执行。"""
-    client = FakeClient([reply("max_tokens", tool_use("toolu_1", "add_expense", {"amount": 3}))])
+    """被截断的 tool_use 参数可能是残缺的，绝不能执行。
+
+    用一份「看起来完整合法」的参数：截断的参数常常也能解析成合法对象，校验拦不住，只能靠 stop_reason。
+    """
+    client = FakeClient([reply("max_tokens", tool_use("toolu_1", "add_expense", LUNCH))])
     messages = []
     run(client, messages, "午饭35")
     assert messages == []
