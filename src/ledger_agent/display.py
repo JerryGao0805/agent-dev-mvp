@@ -104,6 +104,7 @@ class SessionPrinter:
     def __init__(self) -> None:
         self._printed: dict[tuple[str, int], int] = {}  # (event_id, index) → 已打印的字符数
         self._current: str | None = None  # 正在打印、还没换行的那条消息
+        self._thinking: set[str] = set()  # 已经显示过「思考中」的 agent.thinking 事件
 
     def _write(self, event_id: str, index: int, text: str) -> None:
         key = (event_id, index)
@@ -129,9 +130,7 @@ class SessionPrinter:
 
     def close(self) -> None:
         """收尾：换行，清掉记录。span.model_request_end 时也要调用——出错或被中断时完整消息可能永远不来。"""
-        if self._current is not None:
-            print()
-        self._current = None
+        self.break_line()
         self._printed.clear()
 
     def break_line(self) -> None:
@@ -140,10 +139,16 @@ class SessionPrinter:
             print()
             self._current = None
 
+    def thinking(self, event_id: str) -> None:
+        """模型开始思考了。预览的 event_start 和完整的 agent.thinking 都会调用，同一段思考只显示一次。
 
-def show_thinking_started() -> None:
-    # Managed Agents 不提供思考内容（agent.thinking 只是「开始思考了」的信号），完整记录要去 Console 看
-    print(f"{DIM}💭 思考中…{RESET}")
+        Managed Agents 不提供思考内容（agent.thinking 只是「开始思考了」的信号），完整记录要去 Console 看。
+        """
+        if event_id in self._thinking:
+            return
+        self._thinking.add(event_id)
+        self.break_line()
+        print(f"{DIM}💭 思考中…{RESET}")
 
 
 def show_tool_call(name: str, tool_input: dict) -> None:

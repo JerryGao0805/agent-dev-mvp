@@ -173,44 +173,39 @@ def usage_from_response(response, turn: int, requested_model: str) -> RequestUsa
     )
 
 
-def _delta(cur, prev, field: str) -> float:
-    return (getattr(cur, field, None) or 0) - ((getattr(prev, field, None) or 0) if prev else 0)
+def runtime_cost(seconds: float) -> float:
+    """阶段 3 的运行时间费：只按 session 处于 running 状态的时长计费。"""
+    return seconds / 3600 * RUNTIME_USD_PER_HOUR
 
 
-def _cache_writes(u) -> tuple[int, int]:
-    breakdown = getattr(u, "cache_creation", None) if u else None
-    if not breakdown:
-        return 0, 0
-    return breakdown.ephemeral_5m_input_tokens or 0, breakdown.ephemeral_1h_input_tokens or 0
+_TOKEN_FIELDS = ("uncached", "output", "cache_read", "write_5m", "write_1h")
 
 
 def usage_from_session_delta(prev, cur, turn: int, model: str, model_requests: int) -> RequestUsage:
     """阶段 3：用两次 session.usage 累计快照的差值算出一轮的用量。prev 为 None 表示从零开始。
 
+    session.usage 的字段名和 Messages API 的 usage 相同，所以直接用 _attempt 解析、按 _Attempt 计价。
     累计值里没有每次请求的明细，Haiku 的长提示分档（按单次请求的提示长度判断）只能近似：
     按「每次请求平均大小」判断档位，再乘以请求次数。记账对话的提示只有几千 token，碰不到 100K 的门槛。
     """
-    uncached = int(_delta(cur, prev, "input_tokens"))
-    output = int(_delta(cur, prev, "output_tokens"))
-    read = int(_delta(cur, prev, "cache_read_input_tokens"))
-    (w5_cur, w1_cur), (w5_prev, w1_prev) = _cache_writes(cur), _cache_writes(prev)
-    write_5m, write_1h = w5_cur - w5_prev, w1_cur - w1_prev
-    seconds = _delta(cur, prev, "active_seconds")
-
+    now = _attempt(model, cur)
+    before = _attempt(model, prev) if prev else _Attempt(model, 0, 0, 0, 0, 0)
+    delta = {f: getattr(now, f) - getattr(before, f) for f in _TOKEN_FIELDS}
     n = max(model_requests, 1)
-    tokens_cost = estimate_cost(model, uncached / n, output / n, read / n, write_5m / n, write_1h / n)
-    baseline = estimate_cost(model, (uncached + read + write_5m + write_1h) / n, output / n)
-    runtime_cost = seconds / 3600 * RUNTIME_USD_PER_HOUR
+    average = _Attempt(model, **{f: v / n for f, v in delta.items()})
+    tokens_cost, baseline = average.cost(), average.cost_without_cache()
+    seconds = (getattr(cur, "active_seconds", None) or 0) - (getattr(prev, "active_seconds", None) or 0)
+    runtime = runtime_cost(seconds)
     return RequestUsage(
         turn=turn,
         model=model,
-        input_tokens=uncached,
-        cache_read_tokens=read,
-        cache_write_tokens=write_5m + write_1h,
-        output_tokens=output,
+        input_tokens=delta["uncached"],
+        cache_read_tokens=delta["cache_read"],
+        cache_write_tokens=delta["write_5m"] + delta["write_1h"],
+        output_tokens=delta["output"],
         thinking_tokens=None,  # session 的累计用量里没有思考 token 的拆分
-        cost=None if tokens_cost is None else tokens_cost * n + runtime_cost,
-        cost_without_cache=None if baseline is None else baseline * n + runtime_cost,
+        cost=None if tokens_cost is None else tokens_cost * n + runtime,
+        cost_without_cache=None if baseline is None else baseline * n + runtime,
         fallback=False,
         model_requests=model_requests,
         runtime_seconds=seconds,
@@ -238,7 +233,7 @@ def _fmt_runtime(requests: list[RequestUsage]) -> str:
     seconds = sum(r.runtime_seconds for r in requests)
     if not seconds:
         return ""
-    return f" · 运行 {seconds:.1f}s（{_usd(seconds / 3600 * RUNTIME_USD_PER_HOUR)}）"
+    return f" · 运行 {seconds:.1f}s（{_usd(runtime_cost(seconds))}）"
 
 
 def _count(requests: list[RequestUsage]) -> int:

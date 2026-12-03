@@ -24,7 +24,7 @@ import anthropic
 
 from . import db
 from .agent import EFFORT, MODEL, build_system_prompt_without_date, date_context
-from .display import SessionPrinter, show_thinking_started, show_tool_call, show_tool_result, warn
+from .display import SessionPrinter, show_tool_call, show_tool_result, warn
 from .tools import custom_tool_definitions, run_tool_with_confirmation
 from .usage import UsageTracker, usage_from_session_delta
 
@@ -73,7 +73,6 @@ class _Turn:
     """一轮里需要跨事件记住的东西。"""
     pending: set[str] = field(default_factory=set)  # 收到了、还没回复的工具调用
     answered: set[str] = field(default_factory=set)
-    thinking_shown: set[str] = field(default_factory=set)
     model_requests: int = 0
     usage: object = None  # 最新的 session.usage 累计快照
 
@@ -128,7 +127,7 @@ class ManagedSession:
             try:
                 agent = self._client.beta.agents.update(agent_id, **config)
             except anthropic.NotFoundError:
-                agent = None  # 在 Console 里被删掉了：重新创建
+                pass  # 在 Console 里被删掉了：下面重新创建
         if agent is None:
             agent = self._client.beta.agents.create(**config)
             self.startup_notes.append(f"已创建 agent {agent.id}")
@@ -141,7 +140,7 @@ class ManagedSession:
             try:
                 session = self._client.beta.sessions.retrieve(session_id)
             except anthropic.NotFoundError:
-                session = None
+                pass  # 在 Console 里被删掉了：下面新建
             if session is not None and session.status == "terminated":
                 session = None
         if session is None:
@@ -237,13 +236,9 @@ class ManagedSession:
         kind = event.type
         if kind == "event_start":
             if event.event.type == "agent.thinking":
-                turn.thinking_shown.add(event.event.id)
-                printer.break_line()
-                show_thinking_started()
+                printer.thinking(event.event.id)
         elif kind == "agent.thinking":
-            if event.id not in turn.thinking_shown:  # 没开预览、或预览被丢掉时，完整事件才是第一个信号
-                printer.break_line()
-                show_thinking_started()
+            printer.thinking(event.id)  # 没开预览、或预览被丢掉时，完整事件才是第一个信号
         elif kind == "event_delta":
             text = getattr(event.delta.content, "text", None)
             if text:
@@ -353,13 +348,15 @@ class ManagedSession:
 
     @property
     def messages(self) -> list:
-        """把 session 的事件历史整理成和阶段 1、2 相近的 messages 结构，方便对比。"""
-        out = []
-        for event in self._client.beta.sessions.events.list(self.session_id, order="asc"):
-            entry = _event_to_message(event)
-            if entry:
-                out.append(entry)
-        return out
+        """把 session 的事件历史整理成和阶段 1、2 相近的 messages 结构，方便对比。
+        只取对话内容的事件：状态、用量、span 事件差不多占一半，不用拉回来。"""
+        events = self._client.beta.sessions.events.list(self.session_id, order="asc", types=MESSAGE_EVENT_TYPES)
+        return [m for event in events if (m := _event_to_message(event))]
+
+
+# /messages 显示的事件类型，和 _event_to_message 处理的一一对应
+MESSAGE_EVENT_TYPES = ["user.message", "system.message", "agent.message", "agent.thinking",
+                       "agent.custom_tool_use", "user.custom_tool_result"]
 
 
 def _texts(content) -> str:

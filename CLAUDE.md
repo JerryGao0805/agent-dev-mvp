@@ -35,9 +35,9 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 
 ## 架构
 
-`main.py` 根据命令行开关选择 `LoopSession`（阶段 1，默认）、`RunnerSession`（阶段 2，`--runner`）或 `ManagedSession`（阶段 3，`--managed`）。三者接口相同：`run_turn(user_input)`、`reset()`、`messages`。REPL 的命令、每轮的用量行都共用；异常处理链在 `_run_reporting_errors()` 里，启动、每一轮、`/reset`、`/messages` 都经过它（阶段 3 在这几处都会访问 API）。
+`main.py` 根据命令行开关选择 `LoopSession`（阶段 1，默认）、`RunnerSession`（阶段 2，`--runner`）或 `ManagedSession`（阶段 3，`--managed`）。三者接口相同：`label`、`startup_notes`（启动时额外打印的说明，只有阶段 3 非空）、`run_turn(user_input)`、`reset()`、`messages`。REPL 的命令、每轮的用量行都共用；异常处理链在 `_run_reporting_errors()` 里，启动、每一轮、`/reset`、`/messages` 都经过它（阶段 3 在这几处都会访问 API）。
 
-**阶段 1 的数据流**：`LoopSession` → `agent.run_turn()`（手写循环）→ `_stream_response()` 调用 `client.beta.messages.stream()`，交给 `display.StreamPrinter` 边收边打印 → 模型返回 `tool_use` → `_run_tool()`：如果是危险工具，先 `describe_action()` 生成预览，再通过 `confirm()` 问用户 → `tools.execute_tool()`（校验参数并分发）→ `db.py`（SQL）→ 结果包装成 `tool_result` → 回到循环再次请求模型。
+**阶段 1 的数据流**：`LoopSession` → `agent.run_turn()`（手写循环）→ `_stream_response()` 调用 `client.beta.messages.stream()`，交给 `display.StreamPrinter` 边收边打印 → 模型返回 `tool_use` → `tools.run_tool_with_confirmation()`：如果是危险工具，先 `describe_action()` 生成预览，再通过 `confirm()` 问用户 → `tools.execute_tool()`（校验参数并分发）→ `db.py`（SQL）→ 结果包装成 `tool_result` → 回到循环再次请求模型。
 
 **阶段 2 的数据流**：`RunnerSession.run_turn()` → 先 `thread.fork()` 存档 → `thread.append(用户消息)` → `thread.tool_runner(stream=True)` 每次迭代给出一个流 → `StreamPrinter` 打印 → 如果 `stop_reason == "tool_use"`，在循环体里调用 `runner.generate_tool_call_response()`。这时 runner 调用 `runner_tools` 里的工具函数，函数里先过确认门，再转给阶段 1 的 `execute_tool`；结果被缓存，runner 不会再执行一遍。之后 runner 自己把结果发回去。第一次请求是 `thread: create`，带完整的 system 和 tools；之后是 `thread: continue`，只发新增的消息。
 
@@ -47,7 +47,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 
 分层：
 - `db.py` 只负责存储，没有 LLM 逻辑。
-- `tools.py` 放阶段 1 给模型看的 `TOOL_SCHEMAS`，以及三个版本共用的校验、执行、确认预览（`describe_action`）、`REJECTED_BY_USER`。阶段 2、3 共用的「确认后执行」是 `run_tool_with_confirmation()`；阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成。
+- `tools.py` 放阶段 1 给模型看的 `TOOL_SCHEMAS`，以及三个版本共用的校验、执行、确认预览（`describe_action`）、`REJECTED_BY_USER`。「确认后执行」是 `run_tool_with_confirmation()`，三个版本共用，确认门只有这一份；阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成。
 - `agent.py` 放阶段 1 的循环和 system prompt（`build_system_prompt()` 带日期；`build_system_prompt_without_date()` 给阶段 3 用，两者只差日期那一段），以及共用的配置常量（`MODEL`、`EFFORT`、`CACHE_TTL`、`SERVER_FALLBACK_MODELS`……）。
 - `runner_agent.py` 放阶段 2 的 `RunnerSession`；`runner_tools.py` 放阶段 2 用 `@beta_tool` 定义的工具。
 - `managed_agent.py` 放阶段 3 的 `ManagedSession`：控制面（environment / agent / session 的生命周期、`managed.json`）和数据面（事件处理、中断、用量）。
@@ -61,7 +61,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - **把模型回复经过 `_history_content()` 后完整追加进历史**，包括 thinking（含 signature）和 tool_use 块，不能只存文字。唯一的例外是**中途回退**：最后一个 `fallback` 块之前的 thinking、redacted_thinking、tool_use 要去掉（也不执行），`fallback` 块本身留在原位。
 - **同一轮里所有工具的结果放进同一条 user 消息**，每个结果用 `tool_use_id` 和对应的调用配对。
 - **`execute_tool` 和 `describe_action` 永远不抛异常。** 参数错误、工具 bug 都返回 `(错误文字, True)`，作为 `is_error` 的结果交给模型，让模型自己修正参数重试。
-- **确认由代码强制执行，不靠 prompt。** 有 describer 的工具（`_DESCRIBERS`：`delete_expense`、`update_expense`）在 `_run_tool` 里必须先过 `confirm()`。预览出错时直接把错误交给模型，不询问用户，也不执行。预览和执行共用同一个解析函数（比如 `_parse_update`），保证用户看到的就是会被执行的。工具 description 里告诉模型"系统会自动确认"，避免模型在对话里再问一遍。
+- **确认由代码强制执行，不靠 prompt。** 有 describer 的工具（`_DESCRIBERS`：`delete_expense`、`update_expense`）在 `run_tool_with_confirmation()` 里必须先过 `confirm()`。预览出错时直接把错误交给模型，不询问用户，也不执行。预览和执行共用同一个解析函数（比如 `_parse_update`），保证用户看到的就是会被执行的。工具 description 里告诉模型"系统会自动确认"，避免模型在对话里再问一遍。
 - **阶段 1 的所有工具都开了 `eager_input_streaming`，所以服务端不再校验参数。** 校验全靠 `tools.py`：字符串字段不能用 `str()` 强转，非 dict 的输入要拒绝。遇到 `max_tokens` 或 `refusal` 时绝不执行工具。SDK 解析不了 JSON 时会在迭代 stream 时抛 `ValueError`，循环有上限地重新请求；只捕获 `ValueError`，API 错误照常上抛。
 - **缓存前缀在整个会话里必须保持不变。** 用的是自动缓存：`_request_params` 在请求顶层加 `cache_control`，服务端把断点放在最后一个块上并自动后移，`messages` 和 `system` 里不打任何标记。前缀按 tools → system → messages 拼接，工具定义、system prompt、thinking 配置、effort 只要在会话中途变了，后面的缓存就全部失效。所以 system prompt 只在启动时生成一次，里面不能放每次请求都会变的内容（比如精确时间）。已知限制：`/reset` 或撤销一轮之后，工具和 system 那部分不会命中缓存，因为只有最后一块写过缓存。如果在意，可以在 system 上再加一个显式断点。
 - **用量统计和对话历史是两本账。** 被撤销的轮次照样计入 `UsageTracker`。流已开始但中途失败的请求只计次数（`record_unfinished`），因为拿不到准确用量。
@@ -90,7 +90,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - **日期不进 agent 配置。** agent 是带版本的服务端对象，system 里写了日期，每天都会产生一个新版本。日期在每次启动后的第一轮用 `system.message` 发送（对同一请求里的这一轮和之后所有轮次生效）；`/reset` 之后要重新发。**每个请求最多一个 `system.message`，必须是最后一个事件，并且紧跟在它附带的 `user.message` / `user.tool_result` / `user.custom_tool_result` 后面**（SDK 类型 `beta_managed_agents_system_message_event_params.py` 的说明里写着；放在 `user.message` 前面会返回 400，真实 API 实测过）。`FakeManagedAPI` 也按这条规则返回 400。`build_system_prompt_without_date()` 必须和 `build_system_prompt()` 只差日期那一段，`test_stage_3_prompt_is_the_same_rules_without_the_date` 会检查。
 - **session 创建时就固定了 agent 版本**，之后只能改 tools 和 mcp_servers，不能改 system 或 model。改了工具描述或规则后，旧 session 仍然用旧版本；启动时会提示用 `/reset` 换成新配置。
 - **三个版本给模型看的工具一致。** 阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成：加 `"type": "custom"`，去掉 `eager_input_streaming`（自定义工具没有这个字段）。工具执行和确认门复用 `run_tool_with_confirmation()`。
-- **用量是累计快照。** `session.usage` 在每次进入 idle 之前发一次，内容是整个 session 的累计值；本轮用量 = 本轮最后一个快照 − 本轮开始时的快照（接着旧 session 时，起点是 `retrieve` 拿到的累计值）。累计值里没有每次请求的明细：模型请求次数靠数 `span.model_request_end`，Haiku 的长提示分档按「每次请求的平均大小」近似。`list_cost` 四舍五入到美分，Haiku 一轮常常是 0，所以费用自己算：token 费 + 运行时间 × `RUNTIME_USD_PER_HOUR`（$0.08/小时，只算 `running` 状态，等确认时的 idle 不计费）。
+- **用量是累计快照。** `session.usage` 在每次进入 idle 之前发一次，内容是整个 session 的累计值；本轮用量 = 本轮最后一个快照 − 本轮开始时的快照（接着旧 session 时，起点是 `retrieve` 拿到的累计值）。累计值里没有每次请求的明细：模型请求次数靠数 `span.model_request_end`，Haiku 的长提示分档按「每次请求的平均大小」近似。（`span.model_request_end.model_usage` 其实带着每次请求的 token 数，只是没有缓存写入的 5m/1h 拆分；目前没用它，用快照差值的好处是中途漏掉事件也不丢账，差值会算进下一轮。）`list_cost` 四舍五入到美分，Haiku 一轮常常是 0，所以费用自己算：token 费 + 运行时间 × `RUNTIME_USD_PER_HOUR`（$0.08/小时，只算 `running` 状态，等确认时的 idle 不计费）。
 - **逐字显示以完整消息为准。** `event_delta` 是尽力而为，服务端忙时可能只发前半段。`SessionPrinter` 按 `(event_id, index)` 记下已打印的字数，完整的 `agent.message` 到达时只补打剩下的部分。`agent.thinking` 不带思考内容，只显示「思考中…」；完整记录（包括思考）在 Console 的 session 页面。
 - **服务端的数据会一直保留**，直到删除 session。对话内容（金额、备注）存在 Anthropic 的服务器上；`/reset` 会永久删除旧 session。
 
@@ -145,7 +145,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 | `tool_use_id` 配对、截断时不执行工具 | 自己写 | SDK 负责（手动调用时要自己查 stop_reason） | 服务端负责 |
 | 工具定义 | 手写 JSON Schema（`TOOL_SCHEMAS`） | 由类型注解和 docstring 生成，要补 `strict=True` 和可读的校验错误 | `TOOL_SCHEMAS` 改成 `type: custom`，存在服务端的 agent 配置里（带版本） |
 | 工具在哪里执行 | 本进程 | 本进程（runner 调用工具函数） | 本进程（收到 `agent.custom_tool_use` 后执行，再发回结果） |
-| 危险操作确认 | 循环里（`_run_tool`） | 工具函数里（`_dispatch`） | 事件处理里（`run_tool_with_confirmation`） |
+| 危险操作确认（都调用 `run_tool_with_confirmation`） | 循环里 | 工具函数里（`_dispatch`） | 事件处理里（`_run_custom_tool`） |
 | 撤销本轮 | `del messages[turn_start:]` | `fork()` 存档，失败时换回；下一轮重传完整历史 | **做不到**，也不需要：历史合法由服务端保证 |
 | 中断（Ctrl+C） | 撤销本轮 | 撤销本轮 | 先回复悬挂的工具调用，再发 `user.interrupt`，等它停下 |
 | 流式显示 | 自己处理 `content_block_*` 事件（`StreamPrinter`） | 同阶段 1 | 另一套事件格式（`SessionPrinter`）；**看不到思考内容** |

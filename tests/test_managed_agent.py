@@ -13,9 +13,9 @@ from ledger_agent import db, managed_agent
 from ledger_agent.agent import EFFORT, MODEL
 from ledger_agent.managed_agent import INTERRUPTED_RESULT, STALE_RESULT, ManagedSession, state_path
 from ledger_agent.tools import REJECTED_BY_USER, TOOL_SCHEMAS
-from ledger_agent.usage import RUNTIME_USD_PER_HOUR, UsageTracker, estimate_cost
+from ledger_agent.usage import UsageTracker, estimate_cost, runtime_cost
 from sse import (
-    FakeManagedAPI, _session, agent_message, custom_tool_use, idle, message_preview, model_request_end,
+    FakeManagedAPI, _event, _session, agent_message, custom_tool_use, idle, message_preview, model_request_end,
     session_error, thinking_started, usage_snapshot,
 )
 
@@ -40,8 +40,7 @@ def turn(session, usage, user_input):
 
 
 def save_state(**ids):
-    state_path().parent.mkdir(parents=True, exist_ok=True)
-    state_path().write_text(json.dumps(ids))
+    managed_agent._save_state(ids)
 
 
 LUNCH = {"amount": 35, "category": "餐饮", "note": "午饭", "date": "2026-11-20"}
@@ -228,9 +227,7 @@ def test_message_printed_exactly_once(capsys, pieces):
 
 
 def test_thinking_shown_once(capsys):
-    api = FakeManagedAPI([[thinking_started("sevt_th"), {"type": "agent.thinking", "id": "sevt_th",
-                                                          "processed_at": "2026-12-02T08:00:00Z"},
-                           *reply("好。")]])
+    api = FakeManagedAPI([[thinking_started("sevt_th"), _event("agent.thinking", "sevt_th"), *reply("好。")]])
     session, usage = start(api)
     turn(session, usage, "你好")
     assert capsys.readouterr().out.count("思考中") == 1
@@ -256,7 +253,7 @@ def test_usage_is_the_difference_between_snapshots():
     assert (first.input_tokens, first.output_tokens, first.cache_read_tokens, first.cache_write_tokens) == (
         2000, 80, 900, 100)
     assert first.model_requests == 2 and first.runtime_seconds == 4.5
-    expected = (2 * estimate_cost(MODEL, 1000, 40, 450, 50) + 4.5 / 3600 * RUNTIME_USD_PER_HOUR)
+    expected = (2 * estimate_cost(MODEL, 1000, 40, 450, 50) + runtime_cost(4.5))
     assert first.cost == pytest.approx(expected)
 
     assert (second.input_tokens, second.output_tokens, second.cache_read_tokens) == (500, 20, 900)
@@ -333,11 +330,10 @@ def test_reset_deletes_old_session_and_starts_a_new_one():
 def test_messages_come_from_the_event_history():
     save_state(environment_id="env_1", agent_id="agent_1", session_id="sesn_1")
     api = FakeManagedAPI(sessions={"sesn_1": _session("sesn_1", agent_version=1)}, history=[
-        {"type": "user.message", "id": "sevt_1", "processed_at": "2026-12-02T08:00:00Z",
-         "content": [{"type": "text", "text": "午饭35"}]},
+        _event("user.message", content=[{"type": "text", "text": "午饭35"}]),
         custom_tool_use("sevt_t1", "add_expense", LUNCH),
-        {"type": "user.custom_tool_result", "id": "sevt_2", "processed_at": "2026-12-02T08:00:01Z",
-         "custom_tool_use_id": "sevt_t1", "content": [{"type": "text", "text": "{}"}], "is_error": False},
+        _event("user.custom_tool_result", custom_tool_use_id="sevt_t1",
+               content=[{"type": "text", "text": "{}"}], is_error=False),
         model_request_end(),
         agent_message("已记录。"),
         idle("end_turn"),

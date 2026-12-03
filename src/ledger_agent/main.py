@@ -33,6 +33,7 @@ class LoopSession:
     """阶段 1 的会话：自己保存 messages 列表，每轮交给手写的 run_turn。"""
 
     label = "手写循环（阶段 1）"
+    startup_notes = ()  # 启动时要额外打印的说明；只有阶段 3 有
 
     def __init__(
         self,
@@ -145,7 +146,7 @@ def main() -> None:
         return
 
     print(f"💰 记账助手已启动（{session.label}｜模型：{MODEL}｜账本：{db.get_db_path()}）")
-    for note in getattr(session, "startup_notes", ()):
+    for note in session.startup_notes:
         print(f"{DIM}{note}{RESET}")
     print(_HELP)
 

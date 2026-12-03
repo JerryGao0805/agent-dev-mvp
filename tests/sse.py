@@ -16,6 +16,20 @@ import httpx2
 _ids = itertools.count(1)
 
 
+def _sse(events: list[dict]) -> str:
+    """把事件列表拼成 SSE 文本：每个事件一行 event、一行 data。"""
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events)
+
+
+def _mock_client(handler) -> anthropic.Anthropic:
+    """真实的 SDK client，HTTP 请求交给 handler 处理。"""
+    return anthropic.Anthropic(
+        api_key="test",
+        max_retries=0,  # 模拟的错误不要让 SDK 自动重试
+        http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+    )
+
+
 # ---------- 构造 content block：(开始时的块, [增量...]) ----------
 
 def text(t: str):
@@ -47,7 +61,7 @@ def sse_reply(stop_reason: str, *blocks, model: str = "claude-haiku-5-5", input_
     events += [{"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
                 "usage": {"output_tokens": output_tokens}},
                {"type": "message_stop"}]
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events)
+    return _sse(events)
 
 
 class FakeAPI:
@@ -65,11 +79,7 @@ class FakeAPI:
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=reply.encode())
 
     def client(self) -> anthropic.Anthropic:
-        return anthropic.Anthropic(
-            api_key="test",
-            max_retries=0,  # 模拟的错误不要让 SDK 自动重试
-            http_client=httpx2.Client(transport=httpx2.MockTransport(self._handle)),
-        )
+        return _mock_client(self._handle)
 
 
 def server_error() -> httpx2.Response:
@@ -77,10 +87,6 @@ def server_error() -> httpx2.Response:
 
 
 # ==================== 阶段 3：假的 Managed Agents 服务端 ====================
-
-def _sse(events: list[dict]) -> str:
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events)
-
 
 def _event(type_: str, id: str | None = None, **fields) -> dict:
     return {"type": type_, "id": id or f"sevt_{next(_ids)}", "processed_at": "2026-12-02T08:00:00Z", **fields}
@@ -172,7 +178,7 @@ class FakeManagedAPI:
         if parts[1] == "environments":
             return self._json({"id": "env_1", "type": "environment", "name": body["name"]})
         if parts[1] == "agents":
-            if len(parts) == 3 and parts[2] not in ("agent_1",):
+            if len(parts) == 3 and parts[2] != "agent_1":
                 return self._not_found()
             return self._json({"id": "agent_1", "type": "agent", "version": self.agent_version, **body})
         if parts[1] == "sessions" and len(parts) == 2:  # 创建 session
@@ -204,7 +210,7 @@ class FakeManagedAPI:
                 return self._json({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}, 400)
             return self._json({"data": []})
         # 列出事件：支持 types 过滤和 order=desc
-        types = request.url.params.get_list("types[]") or request.url.params.get_list("types")
+        types = request.url.params.get_list("types[]")  # SDK 用方括号格式发数组参数
         events = [e for e in self.history if not types or e["type"] in types]
         if request.url.params.get("order") == "desc":
             events.reverse()
@@ -213,10 +219,7 @@ class FakeManagedAPI:
         return self._json({"data": events, "next_page": None})
 
     def client(self) -> anthropic.Anthropic:
-        return anthropic.Anthropic(
-            api_key="test", max_retries=0,
-            http_client=httpx2.Client(transport=httpx2.MockTransport(self._handle)),
-        )
+        return _mock_client(self._handle)
 
     # ---------- 测试里查看「我们发了什么」 ----------
 

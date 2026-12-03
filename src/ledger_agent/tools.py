@@ -417,9 +417,9 @@ def describe_action(name: str, tool_input: dict) -> tuple[str, bool]:
 
 
 def run_tool_with_confirmation(name: str, tool_input: dict, confirm) -> tuple[str, bool]:
-    """确认门 + 执行，返回 (给模型看的结果, 是否出错)。阶段 2、3 共用；阶段 1 在 agent._run_tool 里写的是同一套流程。
+    """确认门 + 执行，返回 (给模型看的结果, 是否出错)。三个阶段共用，确认门只有这一份。
 
-    危险工具先生成预览：预览出错（参数不合法、记录不存在）就直接把错误交给模型，不打扰用户；
+    确认由代码强制执行，而不是靠 prompt 让模型「记得先问」。危险工具先生成预览：预览出错（参数不合法、记录不存在）就直接把错误交给模型，不打扰用户；
     用户拒绝就返回 REJECTED_BY_USER；只有用户同意才执行。
     """
     if requires_confirmation(name):
@@ -434,10 +434,11 @@ def run_tool_with_confirmation(name: str, tool_input: dict, confirm) -> tuple[st
 def custom_tool_definitions() -> list[dict]:
     """阶段 3（Managed Agents）的自定义工具定义：和 TOOL_SCHEMAS 内容相同，三个版本给模型看的工具一致。
 
-    区别只有格式：加上 "type": "custom"；去掉 eager_input_streaming（自定义工具没有这个字段，
-    参数由服务端拼好后整个放进 agent.custom_tool_use 事件里）。
+    区别只有格式：加上 "type": "custom"，只保留自定义工具有的三个字段。TOOL_SCHEMAS 里阶段 1 专用的
+    eager_input_streaming 不带过去（参数由服务端拼好后整个放进 agent.custom_tool_use 事件里）；
+    以后阶段 1 再加别的请求选项，也不会混进带版本的 agent 配置。
     """
     return [
-        {"type": "custom", **{k: v for k, v in schema.items() if k != "eager_input_streaming"}}
-        for schema in TOOL_SCHEMAS
+        {"type": "custom", "name": s["name"], "description": s["description"], "input_schema": s["input_schema"]}
+        for s in TOOL_SCHEMAS
     ]

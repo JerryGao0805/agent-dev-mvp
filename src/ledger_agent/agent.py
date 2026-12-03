@@ -15,7 +15,7 @@ from datetime import date
 import anthropic
 
 from .display import StreamPrinter, show_tool_result, warn
-from .tools import REJECTED_BY_USER, TOOL_SCHEMAS, describe_action, execute_tool, requires_confirmation
+from .tools import TOOL_SCHEMAS, run_tool_with_confirmation
 from .usage import UsageTracker
 
 MODEL = "claude-haiku-5-5"  # 快、便宜；想换回 Opus 就改成 "claude-opus-5-5"
@@ -129,19 +129,6 @@ def _history_content(content: list) -> list:
     return [b for i, b in enumerate(content) if i >= boundary or b.type not in _PRE_FALLBACK_DROP]
 
 
-# ---------- 执行工具：危险操作先过确认门 ----------
-
-def _run_tool(name: str, tool_input: dict, confirm: Callable[[str], bool]) -> tuple[str, bool]:
-    """执行一个工具调用。确认由代码强制执行，而不是靠 prompt 让模型「记得先问」。"""
-    if requires_confirmation(name):
-        preview, is_error = describe_action(name, tool_input)
-        if is_error:
-            return preview, True  # 参数不合法或记录不存在：不打扰用户，直接把错误交给模型
-        if not confirm(preview):
-            return REJECTED_BY_USER, True
-    return execute_tool(name, tool_input)
-
-
 # ---------- 核心循环 ----------
 
 def run_turn(
@@ -199,7 +186,8 @@ def run_turn(
                 for block in content:
                     if block.type != "tool_use":
                         continue
-                    result, is_error = _run_tool(block.name, block.input, confirm)
+                    # 危险操作先过确认门（预览 → 问用户 → 同意才执行），三个阶段共用同一份
+                    result, is_error = run_tool_with_confirmation(block.name, block.input, confirm)
                     show_tool_result(result, is_error)
                     tool_results.append({
                         "type": "tool_result",

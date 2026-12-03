@@ -67,7 +67,7 @@ def ledger_tool(func) -> ReadableErrorsTool:
 # ---------- 转给阶段 1 的业务逻辑 ----------
 
 def _dispatch(name: str, args: dict, confirm: Callable[[str], bool]) -> str:
-    """执行一个工具调用，流程和阶段 1 的 _run_tool 相同；预期内的失败一律抛 ToolError。"""
+    """执行一个工具调用，确认门和阶段 1、3 是同一份；预期内的失败一律抛 ToolError。"""
     args = {k: v for k, v in args.items() if v is not None}  # 没传的可选参数（None）不往下传
     content, is_error = run_tool_with_confirmation(name, args, confirm)
     if is_error:

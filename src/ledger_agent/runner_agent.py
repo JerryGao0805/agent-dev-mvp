@@ -39,6 +39,7 @@ class RunnerSession:
     """一个 REPL 会话：对外和阶段 1 的 LoopSession 一样，提供 run_turn / reset / messages。"""
 
     label = "Tool Runner + 服务端线程（阶段 2）"
+    startup_notes = ()
 
     def __init__(
         self,
