@@ -1,10 +1,12 @@
 """终端 REPL：读取用户输入 → 交给 agent 处理 → 循环往复。
 
-两种实现可以切换，界面和命令完全一样：
-    uv run ledger            阶段 1：手写的 agent 循环（agent.py）
-    uv run ledger --runner   阶段 2：Tool Runner + 服务端线程（runner_agent.py）
+三种实现可以切换，界面和命令完全一样：
+    uv run ledger             阶段 1：手写的 agent 循环（agent.py）
+    uv run ledger --runner    阶段 2：Tool Runner + 服务端线程（runner_agent.py）
+    uv run ledger --managed   阶段 3：Managed Agents（managed_agent.py）
 
 对话历史在整个会话期间一直保留，所以 agent 能理解「刚才那笔」之类的上下文。
+阶段 3 的对话存在服务端，退出后再启动还能接着聊。
 """
 
 import argparse
@@ -16,6 +18,7 @@ import anthropic
 from . import db
 from .agent import MODEL, build_system_prompt, run_turn
 from .display import DIM, RESET, YELLOW
+from .managed_agent import ManagedSession
 from .runner_agent import RunnerSession
 from .usage import UsageTracker
 
@@ -84,20 +87,66 @@ def _to_jsonable(messages: list) -> list:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="ledger", description="个人记账 agent")
-    parser.add_argument("--runner", action="store_true",
-                        help="用阶段 2 的 Tool Runner + 服务端线程实现（默认是阶段 1 的手写循环）")
+    parser = argparse.ArgumentParser(prog="ledger", description="个人记账 agent（默认是阶段 1 的手写循环）")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--runner", action="store_true", help="阶段 2：Tool Runner + 服务端线程")
+    stage.add_argument("--managed", action="store_true",
+                       help="阶段 3：Managed Agents（首次运行会在服务端创建 agent、environment 和 session）")
     return parser.parse_args()
+
+
+def _run_reporting_errors(fn: Callable[[], object]) -> bool:
+    """运行 fn，把常见的 API 错误转成给人看的提示。返回 fn 是否正常结束。
+
+    错误按「从具体到宽泛」的顺序捕获：AuthenticationError 和 RateLimitError
+    都是 APIStatusError 的子类，必须写在它前面，否则永远匹配不到。
+    """
+    try:
+        fn()
+        return True
+    except KeyboardInterrupt:
+        print("\n已中断本轮。")
+    except anthropic.AuthenticationError:
+        print("API 凭证无效。\n" + _CREDENTIALS_HELP)
+    except anthropic.RateLimitError:
+        print("请求太频繁（429），SDK 已自动重试仍失败，请稍后再试。")
+    except anthropic.APIStatusError as e:
+        print(f"API 错误（HTTP {e.status_code}）：{e.message}")
+    except anthropic.APIConnectionError:
+        print("网络连接失败，请检查网络后重试。")
+    except TypeError as e:
+        # 没有任何凭证时，SDK 在发请求前抛出 TypeError（不是 API 错误）
+        if "authentication method" not in str(e):
+            raise
+        print(_CREDENTIALS_HELP)
+    return False
+
+
+def _make_session(args: argparse.Namespace, client: anthropic.Anthropic, usage: UsageTracker):
+    if args.managed:
+        # 阶段 3 的 system prompt 存在服务端的 agent 配置里，日期另外发送（见 managed_agent.py）
+        return ManagedSession(client, confirm=_ask_confirm, usage=usage)
+    session_cls = RunnerSession if args.runner else LoopSession
+    return session_cls(client, build_system_prompt(), confirm=_ask_confirm, usage=usage)
 
 
 def main() -> None:
     args = _parse_args()
     client = anthropic.Anthropic()
     usage = UsageTracker()
-    session_cls = RunnerSession if args.runner else LoopSession
-    session = session_cls(client, build_system_prompt(), confirm=_ask_confirm, usage=usage)
+    session = None
+
+    def start() -> None:
+        nonlocal session
+        session = _make_session(args, client, usage)
+
+    # 阶段 3 在构造时就要访问 API（同步 agent、打开 session），出错要和每一轮一样给出提示
+    if not _run_reporting_errors(start):
+        return
 
     print(f"💰 记账助手已启动（{session.label}｜模型：{MODEL}｜账本：{db.get_db_path()}）")
+    for note in getattr(session, "startup_notes", ()):
+        print(f"{DIM}{note}{RESET}")
     print(_HELP)
 
     while True:
@@ -112,39 +161,23 @@ def main() -> None:
         if user_input in ("/quit", "/exit"):
             break
         if user_input == "/reset":
-            session.reset()
-            print("对话历史已清空（账本数据和用量统计不受影响）。")
+            if _run_reporting_errors(session.reset):
+                print("对话历史已清空（账本数据和用量统计不受影响）。")
             continue
         if user_input == "/usage":
             print(usage.report())
             continue
         if user_input == "/messages":
-            print(json.dumps(_to_jsonable(session.messages), ensure_ascii=False, indent=2))
+            # 阶段 3 的历史要从服务端取回，也会访问 API
+            _run_reporting_errors(
+                lambda: print(json.dumps(_to_jsonable(session.messages), ensure_ascii=False, indent=2)))
             continue
         if user_input.startswith("/"):
             print(_HELP)
             continue
 
-        # 错误按「从具体到宽泛」的顺序捕获：AuthenticationError 和 RateLimitError
-        # 都是 APIStatusError 的子类，必须写在它前面，否则永远匹配不到
         usage.start_turn()
-        try:
-            session.run_turn(user_input)
-        except KeyboardInterrupt:
-            print("\n已中断本轮。")
-        except anthropic.AuthenticationError:
-            print("API 凭证无效。\n" + _CREDENTIALS_HELP)
-        except anthropic.RateLimitError:
-            print("请求太频繁（429），SDK 已自动重试仍失败，请稍后再试。")
-        except anthropic.APIStatusError as e:
-            print(f"API 错误（HTTP {e.status_code}）：{e.message}")
-        except anthropic.APIConnectionError:
-            print("网络连接失败，请检查网络后重试。")
-        except TypeError as e:
-            # 没有任何凭证时，SDK 在发请求前抛出 TypeError（不是 API 错误）
-            if "authentication method" not in str(e):
-                raise
-            print(_CREDENTIALS_HELP)
+        _run_reporting_errors(lambda: session.run_turn(user_input))
 
         # 不管这一轮是正常结束、被撤销还是出错，只要发出过计费请求就显示用量
         if line := usage.turn_line():

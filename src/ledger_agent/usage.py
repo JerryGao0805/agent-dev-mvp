@@ -43,6 +43,10 @@ PRICES_PER_MTOK = {
     },
 }
 
+# 阶段 3（Managed Agents）在 token 之外还按 session 运行时间计费：只算 running 状态，精确到毫秒；
+# idle（等你发消息、等你确认工具调用）不计费。来源同上价格页的 Claude Managed Agents pricing 一节。
+RUNTIME_USD_PER_HOUR = 0.08
+
 
 def estimate_cost(
     model: str,
@@ -125,6 +129,9 @@ class RequestUsage:
     cost: float | None  # None 表示有模型不在价格表里
     cost_without_cache: float | None  # 同样的 token 全部按原价计费时的费用
     fallback: bool  # 这次请求是否经过了服务端回退
+    # 阶段 3 拿不到每次请求的用量，只有整个 session 的累计值，所以一条记录是「一轮的合计」：
+    model_requests: int = 1  # 这条记录合计了几次模型请求
+    runtime_seconds: float = 0.0  # session 运行时间（阶段 3 才有，已经计入 cost）
 
     @property
     def total_input(self) -> int:
@@ -166,6 +173,50 @@ def usage_from_response(response, turn: int, requested_model: str) -> RequestUsa
     )
 
 
+def _delta(cur, prev, field: str) -> float:
+    return (getattr(cur, field, None) or 0) - ((getattr(prev, field, None) or 0) if prev else 0)
+
+
+def _cache_writes(u) -> tuple[int, int]:
+    breakdown = getattr(u, "cache_creation", None) if u else None
+    if not breakdown:
+        return 0, 0
+    return breakdown.ephemeral_5m_input_tokens or 0, breakdown.ephemeral_1h_input_tokens or 0
+
+
+def usage_from_session_delta(prev, cur, turn: int, model: str, model_requests: int) -> RequestUsage:
+    """阶段 3：用两次 session.usage 累计快照的差值算出一轮的用量。prev 为 None 表示从零开始。
+
+    累计值里没有每次请求的明细，Haiku 的长提示分档（按单次请求的提示长度判断）只能近似：
+    按「每次请求平均大小」判断档位，再乘以请求次数。记账对话的提示只有几千 token，碰不到 100K 的门槛。
+    """
+    uncached = int(_delta(cur, prev, "input_tokens"))
+    output = int(_delta(cur, prev, "output_tokens"))
+    read = int(_delta(cur, prev, "cache_read_input_tokens"))
+    (w5_cur, w1_cur), (w5_prev, w1_prev) = _cache_writes(cur), _cache_writes(prev)
+    write_5m, write_1h = w5_cur - w5_prev, w1_cur - w1_prev
+    seconds = _delta(cur, prev, "active_seconds")
+
+    n = max(model_requests, 1)
+    tokens_cost = estimate_cost(model, uncached / n, output / n, read / n, write_5m / n, write_1h / n)
+    baseline = estimate_cost(model, (uncached + read + write_5m + write_1h) / n, output / n)
+    runtime_cost = seconds / 3600 * RUNTIME_USD_PER_HOUR
+    return RequestUsage(
+        turn=turn,
+        model=model,
+        input_tokens=uncached,
+        cache_read_tokens=read,
+        cache_write_tokens=write_5m + write_1h,
+        output_tokens=output,
+        thinking_tokens=None,  # session 的累计用量里没有思考 token 的拆分
+        cost=None if tokens_cost is None else tokens_cost * n + runtime_cost,
+        cost_without_cache=None if baseline is None else baseline * n + runtime_cost,
+        fallback=False,
+        model_requests=model_requests,
+        runtime_seconds=seconds,
+    )
+
+
 # ---------- 显示 ----------
 
 def _fmt_tokens(requests: list[RequestUsage]) -> str:
@@ -181,6 +232,17 @@ def _fmt_tokens(requests: list[RequestUsage]) -> str:
     if thinking:
         text += f"（思考 {sum(thinking):,}）"
     return text
+
+
+def _fmt_runtime(requests: list[RequestUsage]) -> str:
+    seconds = sum(r.runtime_seconds for r in requests)
+    if not seconds:
+        return ""
+    return f" · 运行 {seconds:.1f}s（{_usd(seconds / 3600 * RUNTIME_USD_PER_HOUR)}）"
+
+
+def _count(requests: list[RequestUsage]) -> int:
+    return sum(r.model_requests for r in requests)
 
 
 def _usd(amount: float) -> str:
@@ -214,7 +276,7 @@ def _rjust(text: str, width: int) -> str:
     return " " * max(0, width - _display_width(text)) + text
 
 
-_COLUMNS = [("轮次", 4), ("请求", 4), ("总输入", 9), ("缓存读", 9), ("缓存写", 9),
+_COLUMNS = [("轮次", 4), ("请求", 5), ("总输入", 9), ("缓存读", 9), ("缓存写", 9),
             ("未缓存", 8), ("输出", 7), ("费用", 10), ("命中率", 7)]
 
 
@@ -242,6 +304,10 @@ class UsageTracker:
         self.requests.append(entry)
         return entry
 
+    def add(self, entry: RequestUsage) -> None:
+        """阶段 3：直接追加一条算好的记录（一轮的合计）。"""
+        self.requests.append(entry)
+
     def record_unfinished(self) -> None:
         self.unfinished += 1
 
@@ -254,7 +320,8 @@ class UsageTracker:
         if not requests:
             # 别显示成「输入 0 · $0.0000」：这些请求已经计费，只是拿不到准确用量
             return f"📊 本轮 {unfinished} 次请求都中途失败，已计费但用量未计入"
-        line = f"📊 本轮 {len(requests)} 次请求 · {_fmt_tokens(requests)} · {_fmt_cost(requests)}"
+        line = (f"📊 本轮 {_count(requests)} 次请求 · {_fmt_tokens(requests)}{_fmt_runtime(requests)}"
+                f" · {_fmt_cost(requests)}")
         if unfinished:
             line += f"（另有 {unfinished} 次请求中途失败，用量未计入）"
         return line
@@ -264,15 +331,22 @@ class UsageTracker:
         if not self.requests and not self.unfinished:
             return "本会话还没有发出过请求。"
         lines = [
-            f"本会话共 {len(self.requests)} 次请求 · {_fmt_tokens(self.requests)} · {_fmt_cost(self.requests)}",
+            f"本会话共 {_count(self.requests)} 次请求 · {_fmt_tokens(self.requests)}{_fmt_runtime(self.requests)}"
+            f" · {_fmt_cost(self.requests)}",
             "",
             _row([name for name, _ in _COLUMNS]) + "  模型",
         ]
-        for i, r in enumerate(self.requests, 1):
+        done = 0  # 已经列出的请求数：阶段 3 一行是一轮的合计，「请求」列显示它覆盖的编号范围
+        for r in self.requests:
+            first, done = done + 1, done + r.model_requests
+            numbers = str(first) if r.model_requests == 1 else f"{first}-{done}" if r.model_requests else "-"
             cost = _usd(r.cost) if r.cost is not None else "未知"
             model = r.model + ("（经回退）" if r.fallback else "")
+            if r.runtime_seconds:
+                merged = f"{r.model_requests} 次请求合计 · " if r.model_requests != 1 else ""
+                model += f"（{merged}运行 {r.runtime_seconds:.1f}s）"
             lines.append(_row([
-                str(r.turn), str(i), f"{r.total_input:,}", f"{r.cache_read_tokens:,}",
+                str(r.turn), numbers, f"{r.total_input:,}", f"{r.cache_read_tokens:,}",
                 f"{r.cache_write_tokens:,}", f"{r.input_tokens:,}", f"{r.output_tokens:,}",
                 cost, f"{r.hit_rate:.0%}",
             ]) + f"  {model}")

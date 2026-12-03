@@ -4,7 +4,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from ledger_agent.usage import UsageTracker, estimate_cost, usage_from_response
+from ledger_agent.usage import (
+    RUNTIME_USD_PER_HOUR, UsageTracker, estimate_cost, usage_from_response, usage_from_session_delta,
+)
 
 
 def response(model="claude-opus-5-5", input_tokens=0, output_tokens=0, thinking=None, iterations=None,
@@ -148,3 +150,31 @@ def test_tracker_turn_line_and_report():
 
     report = t.report()
     assert "共 2 次请求" in report and "1,500" in report and "2 次请求中途失败" in report
+
+
+# ---------- 阶段 3：session 的累计快照 ----------
+
+def snapshot(input_tokens=0, output_tokens=0, cache_read=0, write_5m=0, active_seconds=0.0):
+    return NS(input_tokens=input_tokens, output_tokens=output_tokens, cache_read_input_tokens=cache_read,
+              cache_creation=NS(ephemeral_5m_input_tokens=write_5m, ephemeral_1h_input_tokens=0),
+              active_seconds=active_seconds)
+
+
+def test_session_delta_from_nothing():
+    """新 session 的第一轮：没有上一个快照，从零开始算。"""
+    entry = usage_from_session_delta(None, snapshot(1000, 50, active_seconds=3600), turn=1,
+                                     model="claude-haiku-5-5", model_requests=1)
+    assert (entry.input_tokens, entry.output_tokens) == (1000, 50)
+    tokens = estimate_cost("claude-haiku-5-5", 1000, 50)
+    assert entry.cost == pytest.approx(tokens + RUNTIME_USD_PER_HOUR)  # 运行一小时 = $0.08
+    assert entry.cost_without_cache == pytest.approx(entry.cost)  # 没有缓存时两者相同
+
+
+def test_session_delta_turn_line_shows_runtime_and_request_count():
+    tracker = UsageTracker()
+    tracker.start_turn()
+    tracker.add(usage_from_session_delta(snapshot(100, 10, active_seconds=1.0), snapshot(600, 40, active_seconds=4.5),
+                                         turn=1, model="claude-haiku-5-5", model_requests=3))
+    line = tracker.turn_line()
+    assert "本轮 3 次请求" in line and "运行 3.5s" in line
+    assert "3 次请求合计" in tracker.report()

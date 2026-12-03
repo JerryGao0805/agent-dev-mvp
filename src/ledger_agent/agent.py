@@ -37,17 +37,9 @@ CACHE_TTL = "5m"
 _WEEKDAYS = "一二三四五六日"
 
 
-def build_system_prompt(today: date | None = None) -> str:
-    """system prompt 在会话开始时生成一次。
+_ROLE = "你是一个个人记账助手，帮助用户记录和查询日常支出。"
 
-    模型不知道「今天」是哪天，所以要告诉它，它才能把「昨天」「上周」换算成具体日期。
-    """
-    today = today or date.today()
-    return f"""你是一个个人记账助手，帮助用户记录和查询日常支出。
-
-今天是 {today.isoformat()}（星期{_WEEKDAYS[today.weekday()]}）。
-
-工作规则：
+SYSTEM_RULES = """工作规则：
 - 金额单位是人民币元。
 - 用户说「昨天」「上周」「这个月」等相对时间时，先换算成具体的 YYYY-MM-DD 日期再调用工具。一周从星期一开始。
 - 所有金额统计（合计、分类占比、对比）都必须通过工具获取，不要自己心算或凭记忆回答。
@@ -56,6 +48,23 @@ def build_system_prompt(today: date | None = None) -> str:
 - 删除或修改记录前，先用 query_expenses 找到那笔记录的 id；有多笔都可能匹配时，先问用户是哪一笔。
 - 删除和修改会由系统自动请求用户确认。如果工具结果显示用户拒绝了，如实告知未执行，不要重试。
 - 记账成功后简短确认即可；查询结果用简洁的列表或一两句话呈现。"""
+
+
+def date_context(today: date | None = None) -> str:
+    """告诉模型今天是哪天：模型自己不知道，否则没法把「昨天」「上周」换算成具体日期。"""
+    today = today or date.today()
+    return f"今天是 {today.isoformat()}（星期{_WEEKDAYS[today.weekday()]}）。"
+
+
+def build_system_prompt(today: date | None = None) -> str:
+    """阶段 1、2 的 system prompt：在会话开始时生成一次，日期写在里面。"""
+    return f"{_ROLE}\n\n{date_context(today)}\n\n{SYSTEM_RULES}"
+
+
+def build_system_prompt_without_date() -> str:
+    """阶段 3 的 system prompt：存在服务端的 agent 配置里，所以不能含日期——
+    否则每天都会产生一个新的 agent 版本。日期改在每次启动时用 system.message 事件发送。"""
+    return f"{_ROLE}\n\n{SYSTEM_RULES}"
 
 
 # ---------- 一次请求：流式接收（逐事件打印的代码在 display.py，和阶段 2 共用） ----------

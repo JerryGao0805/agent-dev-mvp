@@ -275,6 +275,15 @@ def test_system_prompt_contains_today():
     assert "2026-11-27（星期五）" in prompt
 
 
+def test_stage_3_prompt_is_the_same_rules_without_the_date():
+    """阶段 3 把 system prompt 存进服务端的 agent 配置，日期另外发送；其余内容必须和阶段 1、2 一致。"""
+    from datetime import date
+    with_date = agent.build_system_prompt(date(2026, 11, 27))
+    date_line = agent.date_context(date(2026, 11, 27))
+    assert with_date.replace(f"{date_line}\n\n", "") == agent.build_system_prompt_without_date()
+    assert "今天是" not in agent.build_system_prompt_without_date()
+
+
 # ---------- 流式输出 ----------
 
 def test_stream_prints_every_piece_exactly_once(capsys):
