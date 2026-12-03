@@ -192,6 +192,13 @@ class FakeManagedAPI:
             return httpx2.Response(200, headers={"content-type": "text/event-stream"},
                                    content=_sse(self.streams.pop(0)).encode())
         if method == "POST":  # 发送事件
+            # 真实服务端的规则：system.message 必须是请求里的最后一个事件（2026-12 实测 400）
+            kinds = [e["type"] for e in body["events"]]
+            if "system.message" in kinds[:-1]:
+                i = kinds.index("system.message")
+                msg = (f"Invalid `system.message` event at events[{i}]: "
+                       "`system.message` must be the last event in the request")
+                return self._json({"type": "error", "error": {"type": "invalid_request_error", "message": msg}}, 400)
             return self._json({"data": []})
         # 列出事件：支持 types 过滤和 order=desc
         types = request.url.params.get_list("types[]") or request.url.params.get_list("types")

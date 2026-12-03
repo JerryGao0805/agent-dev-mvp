@@ -206,12 +206,12 @@ class ManagedSession:
     # ---------- 数据面：一轮对话 ----------
 
     def run_turn(self, user_input: str) -> None:
-        events = []
+        events = [{"type": "user.message", "content": _text(user_input)}]
         if not self._date_sent:
-            # 日期不放在 agent 的 system 里（否则每天一个新版本）。system.message 对之后所有轮次都生效，
-            # 每次启动发一次，隔天接着聊日期也是对的。
+            # 日期不放在 agent 的 system 里（否则每天一个新版本）。system.message 对「同一请求里的这一轮」
+            # 和之后所有轮次都生效，每次启动发一次，隔天接着聊日期也是对的。
+            # 服务端要求它必须是请求里的最后一个事件，放在前面会返回 400。
             events.append({"type": "system.message", "content": _text(date_context())})
-        events.append({"type": "user.message", "content": _text(user_input)})
 
         turn = _Turn()
         printer = SessionPrinter()

@@ -135,7 +135,7 @@ def test_tool_round_trip():
     turn(session, usage, "午饭35")
 
     first, result = api.sent()
-    assert first[-1] == {"type": "user.message", "content": [{"type": "text", "text": "午饭35"}]}
+    assert first[0] == {"type": "user.message", "content": [{"type": "text", "text": "午饭35"}]}
     assert result == [{"type": "user.custom_tool_result", "custom_tool_use_id": "sevt_t1",
                        "content": [{"type": "text", "text": result[0]["content"][0]["text"]}], "is_error": False}]
     assert json.loads(result[0]["content"][0]["text"])["amount"] == 35.0
@@ -152,8 +152,9 @@ def test_date_is_sent_once_per_start():
     turn(session, usage, "二")
 
     first, second = api.sent()
-    assert first[0] == {"type": "system.message",
-                        "content": [{"type": "text", "text": managed_agent.date_context(date.today())}]}
+    # system.message 必须是请求里的最后一个事件（FakeManagedAPI 和真实服务端一样，放错位置返回 400）
+    assert [e["type"] for e in first] == ["user.message", "system.message"]
+    assert first[-1]["content"] == [{"type": "text", "text": managed_agent.date_context(date.today())}]
     assert [e["type"] for e in second] == ["user.message"]
 
 
@@ -326,7 +327,7 @@ def test_reset_deletes_old_session_and_starts_a_new_one():
     assert session.session_id != old
     assert json.loads(state_path().read_text())["session_id"] == session.session_id
     turn(session, usage, "二")
-    assert api.sent()[-1][0]["type"] == "system.message"  # 新 session 要重新告诉它日期
+    assert api.sent()[-1][-1]["type"] == "system.message"  # 新 session 要重新告诉它日期
 
 
 def test_messages_come_from_the_event_history():
